@@ -18,11 +18,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { api } from "@/lib/api"
-import type {
-  T3CodeSettingsUpdate,
-  T3CodeStatusResponse,
-} from "@/lib/api/settings"
+import {
+  t3codeApi,
+  type T3CodeSettingsUpdate,
+  type T3CodeStatusResponse,
+} from "@/lib/api/t3code"
 
 const ROUTING_STAGE_LABELS: { key: string; label: string; hint: string }[] = [
   {
@@ -95,7 +95,7 @@ export function T3CodeSettingsCard() {
       else setLoading(true)
       setError("")
       try {
-        const data = await api.getT3CodeStatus(refresh, search)
+        const data = await t3codeApi.getT3CodeStatus(refresh, search)
         setStatus(data)
         if (syncForm) {
           setRouting(data.routing ?? {})
@@ -156,7 +156,7 @@ export function T3CodeSettingsCard() {
       }
       if (dirty.has("max_concurrent_threads"))
         body.max_concurrent_threads = parsedConc
-      await api.saveT3CodeSettings(body)
+      await t3codeApi.saveT3CodeSettings(body)
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
       await loadStatus(false)

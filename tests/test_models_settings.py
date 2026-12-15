@@ -289,7 +289,7 @@ class TestT3CodeSettingsValidation:
     def test_invalid_field_leaves_all_settings_untouched(self, in_memory_db: AppDatabase, bad):
         from fastapi import HTTPException
 
-        from mira.dashboard.routers.admin import T3CodeSettingsUpdate, set_t3code_settings
+        from mira.fork.dashboard_routes import T3CodeSettingsUpdate, set_t3code_settings
 
         body = T3CodeSettingsUpdate(
             routing={"review": "codex::gpt-5"}, fallback_enabled=True, **bad

@@ -17,6 +17,7 @@ from collections import defaultdict
 import httpx
 
 from mira.config import LLMConfig
+from mira.fork.t3_catalog import fetch_t3code_models
 from mira.llm import provider_profiles as profiles
 from mira.llm import registry
 from mira.llm.base import _get_api_key
@@ -92,26 +93,6 @@ def _fetch_bedrock_sync(config: LLMConfig) -> list[dict]:
     return out
 
 
-async def _fetch_t3code(config: LLMConfig) -> list[dict]:
-    import asyncio
-
-    from mira.llm.t3code.models import format_t3code_model_spec
-    from mira.llm.t3code.provider import T3CodeProvider
-
-    provider = T3CodeProvider(config)
-    snapshot = await asyncio.wait_for(provider.discover_capabilities(), timeout=15.0)
-    out: list[dict] = []
-    for prov in snapshot.available_providers():
-        for model in prov.models:
-            out.append(
-                {
-                    "value": format_t3code_model_spec(prov.provider_instance_id, model.id),
-                    "label": f"{prov.display_name} · {model.display_label}",
-                }
-            )
-    return out
-
-
 async def fetch_catalog(config: LLMConfig) -> list[dict] | None:
     """Live ``[{value, label}]`` list for the active backend, or None if
     unavailable (no network, no boto3, no credentials, ...).
@@ -146,7 +127,7 @@ async def fetch_catalog(config: LLMConfig) -> list[dict] | None:
             if backend == "bedrock":
                 models = await asyncio.to_thread(_fetch_bedrock_sync, config)
             elif backend == "t3code":
-                models = await _fetch_t3code(config)
+                models = await fetch_t3code_models(config)
             elif backend == "openrouter":
                 models = await _fetch_openai_style(config, tools_only=True)
             else:

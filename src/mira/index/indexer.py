@@ -17,6 +17,7 @@ from jinja2 import Environment, FileSystemLoader
 
 from mira.config import MiraConfig, load_config
 from mira.core.file_types import is_indexable_path, language_from_path
+from mira.fork.indexing_errors import is_fatal_indexing_error as _is_fatal_indexing_error
 from mira.index.manifests import is_manifest, parse_manifest
 from mira.index.store import (
     DirectorySummary,
@@ -51,25 +52,6 @@ class IndexingRecoveryPending(RuntimeError):
 
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "llm" / "prompts" / "templates"
-
-# Fatal LLM error codes that should abort repo indexing immediately instead of
-# burning retries across remaining batches.
-_FATAL_INDEXING_LLM_CODES = frozenset(
-    {
-        "t3code_usage_limit",
-        "t3code_auth_failed",
-        "t3code_missing_token",
-        "t3code_token_file_missing",
-    }
-)
-
-
-def _is_fatal_indexing_error(exc: Exception) -> bool:
-    from mira.exceptions import LLMError, NonRetriableLLMError
-
-    if isinstance(exc, NonRetriableLLMError):
-        return True
-    return isinstance(exc, LLMError) and exc.code in _FATAL_INDEXING_LLM_CODES
 
 
 # Patterns to always skip (binaries, vendored code, lock files, etc.)

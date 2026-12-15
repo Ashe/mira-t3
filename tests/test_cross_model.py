@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from mira.config import LLMConfig
+from mira.fork.stage_routing import apply_stage_override as _apply_stage_override
 from mira.llm.t3code.cross_model import (
     AuthoringContext,
     BucketUsage,
@@ -34,7 +35,6 @@ from mira.llm.t3code.usage_probes import (
     probe_codex_usage,
 )
 from mira.models import ReviewComment, Severity
-from mira.platforms.handlers import _apply_stage_override
 from mira.providers.formatting import format_comment_body
 
 

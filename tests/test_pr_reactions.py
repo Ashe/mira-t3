@@ -11,6 +11,7 @@ import pytest
 
 from mira.config import AutoMergeConfig, MiraConfig, ReviewConfig
 from mira.core.auto_merge import AutoMergeOutcome
+from mira.fork.reactions import review_outcome_reaction
 from mira.models import (
     ChunkFailure,
     PRInfo,
@@ -20,7 +21,7 @@ from mira.models import (
     WalkthroughConfidenceScore,
     WalkthroughResult,
 )
-from mira.platforms.handlers import review_outcome_reaction, run_pr_command, run_pr_review
+from mira.platforms.handlers import run_pr_command, run_pr_review
 from mira.providers.forgejo import ForgejoProvider
 from mira.providers.github import GitHubProvider
 from mira.providers.gitlab import GitLabProvider

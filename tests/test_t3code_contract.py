@@ -199,3 +199,20 @@ class TestT3CodeMcpWireContract:
         assert cfg.llm.t3code.fallback.enabled is True
         assert cfg.llm.t3code.fallback.targets == []
         assert cfg.llm.t3code.interaction_mode == "plan"
+
+
+def test_cli_flags_win_over_review_profile_defaults() -> None:
+    from mira.config import MiraConfig
+    from mira.llm.t3code.profiles import apply_profile_with_cli_overrides
+
+    cfg = MiraConfig()
+    cfg.review.profile = "deep"
+    cfg.review.walkthrough = False
+    out = apply_profile_with_cli_overrides(
+        cfg, {"review.profile": "deep", "review.walkthrough": False}
+    )
+    # "deep" turns the walkthrough on; the explicit --no-walkthrough flag must still win.
+    assert out.review.walkthrough is False
+    assert out.review.profile == "deep"
+    plain = apply_profile_with_cli_overrides(cfg, {"review.profile": "deep"})
+    assert plain.review.walkthrough is True
