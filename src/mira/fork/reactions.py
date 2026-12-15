@@ -145,8 +145,9 @@ CI_POLL_SECONDS = 30.0
 # One background CI wait per PR, keyed by "owner/repo#number"; a newer one replaces it.
 # shortcut: waits live in memory and are lost on restart; re-check on CI webhooks if that matters.
 _ci_waits: dict[str, asyncio.Task[None]] = {}
-# Bumped on every evaluation; only the newest evaluation of a PR may start or keep a wait.
-_ci_generation: dict[str, int] = {}
+# Token of the newest evaluation per PR; only it may approve, merge, or start/keep a wait.
+# Entries are removed once that evaluation ends without leaving a wait behind.
+_ci_generation: dict[str, object] = {}
 
 
 async def maybe_run_auto_merge(
@@ -169,16 +170,21 @@ async def maybe_run_auto_merge(
     """
     # The newest evaluation owns the PR: drop any wait still holding an older review result.
     key = f"{platform}:{owner}/{repo}#{number}"
-    generation = _ci_generation.get(key, 0) + 1
-    _ci_generation[key] = generation
+    token = object()
+    _ci_generation[key] = token
     previous = _ci_waits.pop(key, None)
     if previous is not None and not previous.done():
         previous.cancel()
 
     def is_current() -> bool:
-        return _ci_generation.get(key) == generation
+        return _ci_generation.get(key) is token
+
+    def release() -> None:
+        if is_current():
+            del _ci_generation[key]
 
     if config.auto_merge.enabled is not True or platform != "github":
+        release()
         return
 
     async def attempt() -> Any:
@@ -196,6 +202,7 @@ async def maybe_run_auto_merge(
             bot_name=bot_name,
             platform=platform,
             reviewer_label=result.reviewer_label,
+            still_current=is_current,
         )
         if outcome.merged:
             pr_ref = pr_reaction_ref(owner, repo, number, pr_url, head_sha=head_sha)
@@ -219,6 +226,7 @@ async def maybe_run_auto_merge(
         outcome = await attempt()
     except Exception as exc:
         logger.warning("Auto-merge evaluation failed for %s: %s", pr_url, exc)
+        release()
         return
     # A newer evaluation that started while this one awaited owns the PR now.
     if outcome.ci_pending and config.auto_merge.ci_wait_minutes > 0 and is_current():
@@ -229,8 +237,11 @@ async def maybe_run_auto_merge(
         def _forget(done: asyncio.Task[None]) -> None:
             if _ci_waits.get(key) is done:
                 del _ci_waits[key]
+            release()
 
         task.add_done_callback(_forget)
+    else:
+        release()
 
 
 class ReviewReactions:

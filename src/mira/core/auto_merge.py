@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import PurePosixPath
@@ -249,6 +250,7 @@ async def maybe_auto_merge(
     platform: str = "github",
     reviewer_label: str = "",
     transport: httpx.AsyncBaseTransport | None = None,
+    still_current: Callable[[], bool] | None = None,
 ) -> AutoMergeOutcome:
     """Evaluate all safety guardrails and optionally approve + SHA-locked merge a GitHub PR."""
     repo_full = f"{owner}/{repo}"
@@ -390,8 +392,11 @@ async def maybe_auto_merge(
         )
         approved = False
         merged = False
+        superseded = AutoMergeOutcome(eligible=False, reason="superseded by a newer evaluation")
 
         if cfg.approve:
+            if still_current is not None and not still_current():
+                return superseded
             model_label = (reviewer_label or result.reviewer_label or "").strip()
             template = cfg.approve_message
             if not model_label:
@@ -428,6 +433,8 @@ async def maybe_auto_merge(
                 return AutoMergeOutcome(eligible=True, approved=False, merged=False, reason=msg)
 
         if cfg.merge:
+            if still_current is not None and not still_current():
+                return AutoMergeOutcome(eligible=False, approved=approved, reason=superseded.reason)
             merge_resp = await client.put(
                 f"/repos/{owner}/{repo}/pulls/{number}/merge",
                 json={

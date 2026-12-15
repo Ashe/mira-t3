@@ -720,6 +720,8 @@ async def test_older_overlapping_evaluation_cannot_start_a_wait() -> None:
         release_old.set()
         await older
     assert "github:acme/race#5" not in reactions._ci_waits
+    # Both evaluations ended without a wait, so no generation entry is kept around.
+    assert "github:acme/race#5" not in reactions._ci_generation
 
 
 @pytest.mark.asyncio
@@ -749,3 +751,22 @@ async def test_ci_wait_key_includes_the_forge(monkeypatch: pytest.MonkeyPatch) -
     github_wait.cancel()
     with pytest.raises(asyncio.CancelledError):
         await github_wait
+
+
+@pytest.mark.asyncio
+async def test_disabled_auto_merge_keeps_no_generation_entry() -> None:
+    from mira.fork import reactions
+
+    await reactions.maybe_run_auto_merge(
+        config=MiraConfig(auto_merge=AutoMergeConfig(enabled=False)),
+        provider=_RecordingProvider(),
+        owner="acme",
+        repo="off",
+        number=8,
+        pr_url="https://github.com/acme/off/pull/8",
+        head_sha="abc12345",
+        result=_result(5),
+        bot_name="mira-bot",
+        platform="github",
+    )
+    assert "github:acme/off#8" not in reactions._ci_generation

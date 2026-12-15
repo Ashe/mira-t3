@@ -501,3 +501,30 @@ async def test_failed_ci_wins_over_still_running_ci(overrides: dict[str, Any]) -
     assert outcome.merged is False
     assert outcome.ci_pending is False
     assert "failure" in outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_checks", [[False], [True, False]])
+async def test_superseded_evaluation_sends_no_approval_or_merge(
+    current_checks: list[bool],
+) -> None:
+    """A newer evaluation can supersede this one before approval or between approval and merge."""
+    api = _MockGitHubMergeApi()
+    answers = iter(current_checks)
+    outcome = await maybe_auto_merge(
+        cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"]),
+        provider=_DummyProvider(),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://github.com/octo-org/demo-app/pull/7",
+        head_sha="abc12345",
+        result=_clean_result(score=5),
+        bot_name="mira-bot",
+        transport=httpx.MockTransport(api.handler),
+        still_current=lambda: next(answers),
+    )
+    assert outcome.merged is False
+    assert "superseded" in outcome.reason
+    assert len(api.approved_payloads) == len(current_checks) - 1
+    assert api.merge_payloads == []
