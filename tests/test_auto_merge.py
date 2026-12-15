@@ -328,6 +328,8 @@ async def test_auto_merge_blocks_unsafe_live_pr_states(
     assert outcome.merged is False
     assert expected_fragment in outcome.reason
     assert api.merge_payloads == []
+    # Only a CI run that has not finished is worth re-checking later.
+    assert outcome.ci_pending is ("in_progress" in str(overrides))
 
 
 @pytest.mark.asyncio
@@ -464,3 +466,65 @@ async def test_custom_approve_message_and_walkthrough_title() -> None:
     )
     assert "## [Mira](https://miracode.ai/) PR Walkthrough" in md
     assert "Reviewed by Opus 5.5 (medium) · Security by 6.2 Sol (high)" in md
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {
+            "check_runs": [
+                {"name": "slow", "status": "in_progress", "conclusion": None},
+                {"name": "lint", "status": "completed", "conclusion": "failure"},
+            ]
+        },
+        {
+            "check_runs": [{"name": "slow", "status": "in_progress", "conclusion": None}],
+            "commit_statuses": [{"context": "ci/build", "state": "failure"}],
+        },
+    ],
+)
+async def test_failed_ci_wins_over_still_running_ci(overrides: dict[str, Any]) -> None:
+    api = _MockGitHubMergeApi(**overrides)
+    outcome = await maybe_auto_merge(
+        cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"]),
+        provider=_DummyProvider(),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://github.com/octo-org/demo-app/pull/7",
+        head_sha="abc12345",
+        result=_clean_result(score=5),
+        bot_name="mira-bot",
+        transport=httpx.MockTransport(api.handler),
+    )
+    assert outcome.merged is False
+    assert outcome.ci_pending is False
+    assert "failure" in outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_checks", [[False], [True, False]])
+async def test_superseded_evaluation_sends_no_approval_or_merge(
+    current_checks: list[bool],
+) -> None:
+    """A newer evaluation can supersede this one before approval or between approval and merge."""
+    api = _MockGitHubMergeApi()
+    answers = iter(current_checks)
+    outcome = await maybe_auto_merge(
+        cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"]),
+        provider=_DummyProvider(),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://github.com/octo-org/demo-app/pull/7",
+        head_sha="abc12345",
+        result=_clean_result(score=5),
+        bot_name="mira-bot",
+        transport=httpx.MockTransport(api.handler),
+        still_current=lambda: next(answers),
+    )
+    assert outcome.merged is False
+    assert "superseded" in outcome.reason
+    assert len(api.approved_payloads) == len(current_checks) - 1
+    assert api.merge_payloads == []
