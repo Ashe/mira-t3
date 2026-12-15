@@ -5,6 +5,8 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass, field
 
+from mira.review_outcome import DeliveryReceipt, ReviewOutcome
+
 WALKTHROUGH_MARKER = "<!-- mira-walkthrough -->"
 PR_SUMMARY_START = "<!-- mira-pr-summary-start -->"
 PR_SUMMARY_END = "<!-- mira-pr-summary-end -->"
@@ -528,6 +530,14 @@ class ReviewResult:
     pr_file_count: int = 0
     # Short human-friendly reviewer model + effort label (e.g. "6.2 Sol (high)").
     reviewer_label: str = ""
+    delivery: DeliveryReceipt | None = field(default=None, repr=False)
+    drafted_count: int | None = None
+    outcome: ReviewOutcome | None = None
+
+    def begin_delivery(self) -> DeliveryReceipt:
+        """Start one provider call; internal retries retain the same receipt."""
+        self.delivery = DeliveryReceipt(len(self.comments))
+        return self.delivery
 
 
 @dataclass
