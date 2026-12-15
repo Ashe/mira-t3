@@ -1627,14 +1627,23 @@ class ReviewEngine:
                 skipped_reason="No files to review",
             )
 
-        filtered = filter_files(patch.files, self.config.filter)
+        only_paths = getattr(self, "_review_only_paths", None)
+        # Apply review-rest's path list and the max_files cap ourselves, so files
+        # past the cap are recorded as skipped (and reachable by review-rest)
+        # instead of silently vanishing.
+        max_files = self.config.filter.max_files
+        uncapped = filter_files(
+            [f for f in patch.files if only_paths is None or f.path in only_paths],
+            self.config.filter.model_copy(update={"max_files": len(patch.files) or 1}),
+        )
+        filtered = uncapped[:max_files]
+        capped = [(f.path, "max files limit reached") for f in uncapped[max_files:]]
         if not filtered:
             return ReviewResult(
                 summary="All files were filtered out.",
                 skipped_reason="All files matched exclusion rules",
             )
 
-        only_paths = getattr(self, "_review_only_paths", None)
         selected, skipped = _select_files_by_priority(
             filtered,
             max_total_size=self.config.review.max_diff_size,
@@ -1647,7 +1656,8 @@ class ReviewEngine:
                 skipped_reason="All files exceeded size limits or were deprioritized.",
             )
 
-        all_paths = [f.path for f in filtered]
+        skipped += capped
+        all_paths = [f.path for f in uncapped]
         selected_paths = [f.path for f in selected]
         skipped_paths_only = [p for p, _reason in skipped]
 
@@ -1655,7 +1665,7 @@ class ReviewEngine:
             logger.info(
                 "Reviewing %d of %d files (skipped %d due to size/priority caps)",
                 len(selected),
-                len(filtered),
+                len(uncapped),
                 len(skipped),
             )
 

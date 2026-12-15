@@ -381,6 +381,33 @@ class TestReviewEngine:
         assert "README.md" in result.skipped_paths
 
     @pytest.mark.asyncio
+    async def test_max_files_cap_records_skipped_and_review_rest_reaches_them(
+        self, mock_llm: LLMProvider
+    ):
+        """Files past filter.max_files are skipped visibly, and review-rest can review them."""
+
+        def new_file(path: str, lines: int) -> str:
+            body = "".join(f"+line {i}\n" for i in range(lines))
+            return (
+                f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+                f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n{body}"
+            )
+
+        diff = new_file("src/a.py", 3) + new_file("src/b.py", 2) + new_file("src/c.py", 1)
+        config = MiraConfig()
+        config.filter.max_files = 2
+        config.filter.confidence_threshold = 0.0
+
+        result = await ReviewEngine(config=config, llm=mock_llm).review_diff(diff)
+        assert "src/c.py" in result.skipped_paths
+        assert "src/c.py" in result.total_paths
+
+        rest = ReviewEngine(config=config, llm=mock_llm)
+        rest._review_only_paths = {"src/c.py"}  # type: ignore[attr-defined]
+        rest_result = await rest.review_diff(diff)
+        assert rest_result.reviewed_paths == ["src/c.py"]
+
+    @pytest.mark.asyncio
     async def test_include_summary_false(self, mock_llm: LLMProvider, sample_diff_text: str):
         """Fix 4: When include_summary is False, summary is empty."""
         config = MiraConfig()
