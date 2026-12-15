@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from mira.config import LLMConfig
-from mira.llm.base import LLMProviderProtocol
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from mira.config import LLMConfig
+    from mira.llm.base import LLMProviderProtocol
 
 
-def create_llm(config: LLMConfig) -> LLMProviderProtocol:
+def create_llm(config: LLMConfig, *, purpose: str | None = None) -> LLMProviderProtocol:
     """Create the appropriate LLM provider based on config.provider.
 
     Returns an instance satisfying LLMProviderProtocol.
@@ -20,6 +23,11 @@ def create_llm(config: LLMConfig) -> LLMProviderProtocol:
         from mira.llm.codex_cli import CodexCLIProvider
 
         return CodexCLIProvider(config)
+
+    if config.provider in {"t3code", "t3-code", "t3_code"}:
+        from mira.llm.t3code.provider import T3CodeProvider
+
+        return T3CodeProvider(config, purpose=purpose or config.t3code_purpose)
 
     if config.api_style == "responses":
         from mira.llm.responses import ResponsesProvider

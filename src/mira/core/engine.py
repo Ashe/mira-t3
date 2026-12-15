@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -599,11 +600,26 @@ class ReviewEngine:
         dry_run: bool = False,
         indexing_llm: LLMProviderProtocol | None = None,
         security_llm: LLMProviderProtocol | None = None,
+        verification_llm: LLMProviderProtocol | None = None,
+        summary_llm: LLMProviderProtocol | None = None,
+        dependency_llm: LLMProviderProtocol | None = None,
     ) -> None:
+        self._security_only = False
+        if config.review.profile:
+            from mira.llm.t3code.profiles import apply_review_profile, available_profiles
+
+            prof = available_profiles(config.review.profiles).get(
+                config.review.profile.strip().lower()
+            )
+            self._security_only = bool(prof and prof.security_only)
+            config = apply_review_profile(config, config.review.profile)
         self.config = config
         self.llm = llm
         self.indexing_llm = indexing_llm or llm
         self.security_llm = security_llm or llm
+        self.verification_llm = verification_llm or self.indexing_llm
+        self.summary_llm = summary_llm
+        self.dependency_llm = dependency_llm or self.indexing_llm
         self.provider = provider
         self.bot_name = bot_name
         self.dry_run = dry_run
@@ -615,6 +631,59 @@ class ReviewEngine:
         self._agentic_source_fetcher: SourceFetcher | None = None
         self._agentic_repo_tree: list[str] = []
 
+    def _walkthrough_title(self) -> str:
+        return " ".join(self.config.review.walkthrough_title.split()) or "Mira PR Walkthrough"
+
+    def _reviewer_attribution(self) -> tuple[str, str]:
+        """Return (short_primary_label, walkthrough_footer_label) for the active reviewer LLM."""
+        from mira.llm.t3code.cross_model import format_short_model_label
+
+        def _extract(llm_obj: object) -> str:
+            ran = getattr(llm_obj, "completed_models", None)
+            if isinstance(ran, list) and ran:
+                # A chunked review can fall back on some chunks only: name every model.
+                labels = [
+                    format_short_model_label(m, e if isinstance(e, str) and e.strip() else None)
+                    for m, e in ran
+                ]
+                return " + ".join(dict.fromkeys(label for label in labels if label))
+            cfg = getattr(llm_obj, "config", None)
+            if cfg is None:
+                return ""
+            model = getattr(cfg, "model", "")
+            if not isinstance(model, str) or not model.strip():
+                return ""
+            raw_opts = getattr(cfg, "t3code_options", None)
+            opts = raw_opts if isinstance(raw_opts, dict) else {}
+            raw_prov = getattr(cfg, "provider", "")
+            prov = raw_prov.strip().lower() if isinstance(raw_prov, str) else ""
+            if prov in {"t3code", "t3-code", "t3_code"}:
+                effort = (
+                    opts.get("reasoningEffort")
+                    or opts.get("effort")
+                    or opts.get("thought_level")
+                    or opts.get("variant")
+                    or getattr(cfg, "reasoning_effort", None)
+                )
+            else:
+                effort = (
+                    opts.get("reasoningEffort")
+                    or opts.get("effort")
+                    or getattr(cfg, "reasoning_effort", None)
+                    or getattr(cfg, "review_reasoning_effort", None)
+                )
+            effort_str = effort if isinstance(effort, str) and effort.strip() else None
+            return format_short_model_label(model, effort_str)
+
+        primary = _extract(self.llm)
+        if not primary:
+            return ("", "")
+        if self.config.review.security_pass and self.security_llm is not None:
+            sec = _extract(self.security_llm)
+            if sec and sec != primary:
+                return (primary, f"Reviewed by {primary} · Security by {sec}")
+        return (primary, f"Reviewed by {primary}")
+
     async def _post_placeholder_comment(self, pr_info: PRInfo) -> int | None:
         """Post an immediate 'Reviewing this PR...' comment and return its ID.
 
@@ -623,7 +692,9 @@ class ReviewEngine:
         """
         if not self.provider:
             return None
-        placeholder = f"{WALKTHROUGH_MARKER}\n## Mira PR Walkthrough\n\n*🔍 Reviewing this PR…*\n"
+        placeholder = (
+            f"{WALKTHROUGH_MARKER}\n## {self._walkthrough_title()}\n\n*🔍 Reviewing this PR…*\n"
+        )
         existing_id = await self.provider.find_bot_comment(pr_info, WALKTHROUGH_MARKER)
         if existing_id is not None:
             await self.provider.update_comment(pr_info, existing_id, placeholder)
@@ -639,7 +710,7 @@ class ReviewEngine:
         """
         if not self.provider:
             return
-        markdown = f"{WALKTHROUGH_MARKER}\n## Mira PR Walkthrough\n\n*{reason}*\n"
+        markdown = f"{WALKTHROUGH_MARKER}\n## {self._walkthrough_title()}\n\n*{reason}*\n"
         try:
             await self.provider.update_comment(pr_info, comment_id, markdown)
         except Exception as exc:
@@ -888,6 +959,9 @@ class ReviewEngine:
         run_id = await self._start_check(pr_info)
         try:
             result = await self._review_pr(pr_info)
+        except asyncio.CancelledError:
+            # Superseded by a newer push: do not overwrite the PR check with failure.
+            raise
         except BaseException:
             await self._finish_check(pr_info, run_id, "failure", None)
             raise
@@ -956,6 +1030,7 @@ class ReviewEngine:
                     in_progress=True,
                     incremental_since=incremental_since,
                     pr_file_count=pr_file_count,
+                    title=self._walkthrough_title(),
                 )
                 await self.provider.update_comment(pr_info, placeholder_id, markdown)
                 _walkthrough_result[0] = wt
@@ -1094,6 +1169,16 @@ class ReviewEngine:
             )
             result.incremental_since = incremental_since
             result.pr_file_count = pr_file_count
+        except _asyncio.CancelledError:
+            if overlap_task is not None:
+                overlap_task.cancel()
+            notify_task = getattr(self, "_walkthrough_notify_task", None)
+            if notify_task is not None:
+                notify_task.cancel()
+                self._walkthrough_notify_task = None
+            # Do not overwrite the shared walkthrough placeholder when cancelled by a
+            # newer push; the superseding review owns that comment now.
+            raise
         except BaseException as exc:
             if overlap_task is not None:
                 overlap_task.cancel()
@@ -1123,11 +1208,12 @@ class ReviewEngine:
                             failure_notice=self._format_failure_notice(exc),
                             incremental_since=incremental_since,
                             pr_file_count=pr_file_count,
+                            title=self._walkthrough_title(),
                         )
                     else:
                         failure_body = (
                             f"{WALKTHROUGH_MARKER}\n"
-                            "## Mira PR Walkthrough\n\n"
+                            f"## {self._walkthrough_title()}\n\n"
                             "---\n\n"
                             "<details>\n"
                             "<summary><b>❌ Review failed</b> — click for details</summary>\n\n"
@@ -1170,6 +1256,14 @@ class ReviewEngine:
                 result.comments = kept
                 if result.key_issues:
                     result.key_issues = _drop_orphan_key_issues(result.key_issues, kept)
+
+        primary_reviewer, footer_reviewer = self._reviewer_attribution()
+        if self.config.review.show_reviewer_model:
+            result.reviewer_label = primary_reviewer
+            walkthrough_reviewer = footer_reviewer
+        else:
+            result.reviewer_label = ""
+            walkthrough_reviewer = ""
 
         if result.walkthrough:
             unverified = (
@@ -1274,6 +1368,8 @@ class ReviewEngine:
                         ),
                         incremental_since=result.incremental_since,
                         pr_file_count=result.pr_file_count,
+                        title=self._walkthrough_title(),
+                        reviewer_label=walkthrough_reviewer,
                     )
                     comment_id = placeholder_id
                     if comment_id is None:
@@ -1306,7 +1402,7 @@ class ReviewEngine:
             )
             if all_chunks_failed:
                 markdown = (
-                    f"{WALKTHROUGH_MARKER}\n## Mira PR Walkthrough\n\n---\n\n"
+                    f"{WALKTHROUGH_MARKER}\n## {self._walkthrough_title()}\n\n---\n\n"
                     "<details>\n"
                     "<summary><b>❌ Review failed</b> — click for details</summary>\n\n"
                     f"{self._format_chunk_failure_notice(result.failed_chunks)}\n\n"
@@ -1533,14 +1629,23 @@ class ReviewEngine:
                 skipped_reason="No files to review",
             )
 
-        filtered = filter_files(patch.files, self.config.filter)
+        only_paths = getattr(self, "_review_only_paths", None)
+        # Apply review-rest's path list and the max_files cap ourselves, so files
+        # past the cap are recorded as skipped (and reachable by review-rest)
+        # instead of silently vanishing.
+        max_files = self.config.filter.max_files
+        uncapped = filter_files(
+            [f for f in patch.files if only_paths is None or f.path in only_paths],
+            self.config.filter.model_copy(update={"max_files": len(patch.files) or 1}),
+        )
+        filtered = uncapped[:max_files]
+        capped = [(f.path, "max files limit reached") for f in uncapped[max_files:]]
         if not filtered:
             return ReviewResult(
                 summary="All files were filtered out.",
                 skipped_reason="All files matched exclusion rules",
             )
 
-        only_paths = getattr(self, "_review_only_paths", None)
         selected, skipped = _select_files_by_priority(
             filtered,
             max_total_size=self.config.review.max_diff_size,
@@ -1553,7 +1658,8 @@ class ReviewEngine:
                 skipped_reason="All files exceeded size limits or were deprioritized.",
             )
 
-        all_paths = [f.path for f in filtered]
+        skipped += capped
+        all_paths = [f.path for f in uncapped]
         selected_paths = [f.path for f in selected]
         skipped_paths_only = [p for p, _reason in skipped]
 
@@ -1561,7 +1667,7 @@ class ReviewEngine:
             logger.info(
                 "Reviewing %d of %d files (skipped %d due to size/priority caps)",
                 len(selected),
-                len(filtered),
+                len(uncapped),
                 len(skipped),
             )
 
@@ -1622,8 +1728,9 @@ class ReviewEngine:
                 # wrong. The bounded excerpt is what makes a "not generated"
                 # walkthrough diagnosable from the server log alone.
                 attempt = 0
+                wt_llm = self.summary_llm or self.llm
                 while True:
-                    wt_raw = await self.llm.walkthrough(wt_messages)
+                    wt_raw = await wt_llm.walkthrough(wt_messages)
                     try:
                         wt_parsed = parse_walkthrough_response(wt_raw)
                         break
@@ -2080,7 +2187,11 @@ class ReviewEngine:
                         )
                     )
 
-        review_task = _asyncio.gather(*[_review_chunk(i, c) for i, c in enumerate(chunks)])
+        review_task = (
+            _asyncio.sleep(0, result=[])
+            if self._security_only
+            else _asyncio.gather(*[_review_chunk(i, c) for i, c in enumerate(chunks)])
+        )
         # Per-chunk executors (fresh per call) so each chunk gets its own
         # 50KB tool-output budget; one shared executor would let an early
         # chunk exhaust the budget and wedge later chunks.
@@ -2108,6 +2219,7 @@ class ReviewEngine:
                 security_llm=self.security_llm,
                 agentic_executor_factory=_security_executor_factory,
                 max_hops=self.config.review.agentic_max_hops,
+                resolved_threads=resolved_threads,
             )
             if self.config.review.security_pass
             else _asyncio.sleep(0, result=[])
@@ -2147,7 +2259,7 @@ class ReviewEngine:
                 manifest_files,
                 existing_packages,
                 pr_title,
-                indexing_llm=self.indexing_llm,
+                indexing_llm=self.dependency_llm,
             )
             if manifest_files
             else _asyncio.sleep(0, result=[])
@@ -2282,7 +2394,7 @@ class ReviewEngine:
                     final_comments,
                     learned_rules=learned_rules or None,
                     custom_rules=custom_rules or None,
-                    indexing_llm=self.indexing_llm,
+                    indexing_llm=self.verification_llm,
                     diff_files=critique_files,
                     audit=audit,
                     held_back=held_back,
@@ -2314,7 +2426,7 @@ class ReviewEngine:
                         pr_title,
                         pr_description,
                         fallback=original_summary,
-                        indexing_llm=self.indexing_llm,
+                        indexing_llm=self.summary_llm or self.indexing_llm,
                     )
                 except Exception as exc:
                     logger.warning("Summary regeneration failed, using original: %s", exc)
@@ -2341,11 +2453,13 @@ class ReviewEngine:
                     walkthrough,
                     pr_title,
                     pr_description,
-                    indexing_llm=self.indexing_llm,
+                    indexing_llm=self.summary_llm or self.indexing_llm,
                 )
             except Exception as exc:
                 logger.warning("PR summary generation failed: %s", exc)
                 pr_summary_block = ""
+
+        t3_sessions = self._collect_t3_sessions()
 
         return ReviewResult(
             comments=final_comments,
@@ -2365,4 +2479,31 @@ class ReviewEngine:
             dependency_failures=dependency_failures,
             audit=audit,
             unverified_findings=held_back,
+            t3_sessions=t3_sessions,
         )
+
+    def _collect_t3_sessions(self) -> list[dict]:
+        """Gather deduplicated T3 Code thread execution records across stage LLMs."""
+        seen_threads: set[str] = set()
+        records: list[dict] = []
+        stage_llms = [
+            self.llm,
+            self.indexing_llm,
+            self.security_llm,
+            self.verification_llm,
+            self.summary_llm,
+            self.dependency_llm,
+        ]
+        for provider_obj in stage_llms:
+            if provider_obj is None:
+                continue
+            exec_records = getattr(provider_obj, "execution_records", None)
+            if not exec_records:
+                continue
+            for rec in exec_records:
+                key = f"{rec.thread_id}:{rec.run_id or ''}"
+                if key in seen_threads:
+                    continue
+                seen_threads.add(key)
+                records.append(rec.to_dict())
+        return records

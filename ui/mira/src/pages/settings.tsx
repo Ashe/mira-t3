@@ -1,6 +1,7 @@
 import { Loader2 } from "lucide-react"
 import { useEffect, useState } from "react"
 
+import { T3CodeSettingsCard } from "@/components/dashboard/t3code-settings-card"
 import { ModelCombobox, type ModelOption } from "@/components/model-combobox"
 import { Button } from "@/components/ui/button"
 import {
@@ -135,6 +136,25 @@ export function SettingsPage() {
     })
   }, [currentUser])
 
+  // Re-sync review.profile when entering the review section, since
+  // T3CodeSettingsCard can change it. Other unsaved edits are kept.
+  useEffect(() => {
+    if (!currentUser?.is_admin || section !== "review") return
+    api
+      .getGlobalSettings()
+      .then((s) => {
+        const profile = s.overrides.review?.profile
+        setOverrides((prev) => {
+          const review = { ...prev.review }
+          if (profile === undefined) delete review.profile
+          else review.profile = profile
+          return { ...prev, review }
+        })
+      })
+      // The initial load already reports errors; a failed re-sync keeps local state.
+      .catch(() => {})
+  }, [currentUser, section])
+
   if (!currentUser?.is_admin) {
     return (
       <div className="p-6 text-sm text-muted-foreground">
@@ -144,7 +164,10 @@ export function SettingsPage() {
   }
 
   const httpBackend =
-    modelsLoaded && backend !== "bedrock" && backend !== "codex-cli"
+    modelsLoaded &&
+    backend !== "bedrock" &&
+    backend !== "codex-cli" &&
+    backend !== "t3code"
 
   const saveModels = async () => {
     if (!modelsLoaded) return
@@ -514,6 +537,8 @@ export function SettingsPage() {
       </div>
 
       {section === "models" && (
+        <div className="space-y-6">
+        {backend === "t3code" && <T3CodeSettingsCard />}
         <Card>
           <CardHeader>
             <CardTitle>Models</CardTitle>
@@ -521,9 +546,11 @@ export function SettingsPage() {
               Choose models for indexing and PR reviews
               {backend &&
                 ` — listed from ${
-                  { openrouter: "OpenRouter", bedrock: "AWS Bedrock" }[
-                    backend
-                  ] ?? "your configured endpoint"
+                  {
+                    openrouter: "OpenRouter",
+                    bedrock: "AWS Bedrock",
+                    t3code: "T3 Code",
+                  }[backend] ?? "your configured endpoint"
                 }`}
             </CardDescription>
           </CardHeader>
@@ -664,7 +691,7 @@ export function SettingsPage() {
                 automatically when unsupported.
               </p>
             </div>
-            {backend !== "bedrock" && (
+            {httpBackend && (
               <div className="space-y-2">
                 <label className="text-sm font-medium">API Protocol</label>
                 <Select value={apiStyle} onValueChange={setApiStyle}>
@@ -713,6 +740,7 @@ export function SettingsPage() {
             </div>
           </CardContent>
         </Card>
+        </div>
       )}
 
       {section === "review" && (

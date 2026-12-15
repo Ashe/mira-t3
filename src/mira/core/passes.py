@@ -550,6 +550,7 @@ async def security_review_pass(
     security_llm: LLMProviderProtocol | None = None,
     agentic_executor_factory: Callable[[], object] | None = None,
     max_hops: int = DEFAULT_AGENTIC_MAX_HOPS,
+    resolved_threads: list[dict] | None = None,
 ) -> PassResult:
     """Dedicated security review on the security tier (``security_model`` → review model).
 
@@ -591,6 +592,7 @@ async def security_review_pass(
             pr_title,
             executor=agentic_executor_factory() if agentic_executor_factory else None,
             max_hops=max_hops,
+            resolved_threads=resolved_threads,
         )
         single_failures = [outcome.failure] if outcome.failure else []
         return PassResult(outcome.comments, single_failures)
@@ -612,6 +614,7 @@ async def security_review_pass(
                 pr_title,
                 executor=agentic_executor_factory() if agentic_executor_factory else None,
                 max_hops=max_hops,
+                resolved_threads=resolved_threads,
             )
 
     results = await asyncio.gather(*[_bounded(c.files) for c in chunks])
@@ -632,6 +635,7 @@ async def _security_scan_once(
     pr_title: str,
     executor: object | None = None,
     max_hops: int = DEFAULT_AGENTIC_MAX_HOPS,
+    resolved_threads: list[dict] | None = None,
 ) -> _SecurityScanOutcome:
     """Run the security scan on a single chunk of files.
 
@@ -641,7 +645,11 @@ async def _security_scan_once(
     ``fallback_llm``. A total failure is returned as metadata so the main
     review can surface a security-incomplete notice without failing itself.
     """
-    messages = build_security_review_prompt(files=files, pr_title=pr_title)
+    messages = build_security_review_prompt(
+        files=files,
+        pr_title=pr_title,
+        resolved_threads=resolved_threads,
+    )
     raw = ""
     hops: int | None = None
     loop_error = ""

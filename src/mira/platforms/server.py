@@ -136,6 +136,9 @@ def create_app(
             bb_task.cancel()
         if not vuln_task.done():
             vuln_task.cancel()
+        from mira.llm.t3code.provider import cleanup_live_threads
+
+        await cleanup_live_threads()
 
     app = FastAPI(title="Mira", lifespan=lifespan)
 

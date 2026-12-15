@@ -1,0 +1,127 @@
+name: Upstream Mira Compatibility Check
+
+on:
+  schedule:
+    # Check weekly on Mondays at 08:00 UTC for new upstream miracodeai/mira releases
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream miracodeai/mira branch or tag to test against"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout integration branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream miracodeai/mira
+        env:
+          UPSTREAM_REF: ${{ github.event.inputs.upstream_ref || 'main' }}
+        run: |
+          git remote add upstream https://github.com/miracodeai/mira.git || true
+          git fetch upstream -- "$UPSTREAM_REF"
+          BASE_SHA=$(git rev-parse HEAD)
+          UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+          echo "UPSTREAM_SHA=$UPSTREAM_SHA" >> "$GITHUB_ENV"
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" "$BASE_SHA"; then
+            echo "UP_TO_DATE=true" >> "$GITHUB_ENV"
+            echo "Already up to date with upstream/$UPSTREAM_REF ($UPSTREAM_SHA)."
+          else
+            echo "UP_TO_DATE=false" >> "$GITHUB_ENV"
+            echo "New upstream commits available up to $UPSTREAM_SHA."
+          fi
+
+      - name: Attempt test merge with upstream
+        if: env.UP_TO_DATE == 'false'
+        id: merge
+        run: |
+          git config user.name "mira-upstream-bot"
+          git config user.email "mira-upstream-bot@users.noreply.github.com"
+          BRANCH="chore/upstream-sync-${UPSTREAM_SHA:0:7}"
+          echo "SYNC_BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          git checkout -b "$BRANCH"
+          if git merge --no-edit "$UPSTREAM_SHA"; then
+            echo "MERGED=true" >> "$GITHUB_ENV"
+          else
+            echo "MERGED=false" >> "$GITHUB_ENV"
+            git diff --name-only --diff-filter=U > conflicts.txt || true
+            cat conflicts.txt
+            git merge --abort
+          fi
+
+      - name: Set up Python & uv
+        if: env.UP_TO_DATE == 'false' && env.MERGED == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Python contract & unit tests
+        if: env.UP_TO_DATE == 'false' && env.MERGED == 'true'
+        run: |
+          uv run --extra dev --extra serve pytest tests/ -q --ignore=tests/evals --ignore=tests/test_integration.py
+          uv run --extra dev ruff check \
+            src/mira/llm/t3code \
+            src/mira/mcp \
+            src/mira/core/auto_merge.py \
+            tests/test_t3code_provider.py \
+            tests/test_t3code_contract.py \
+            tests/test_auto_merge.py \
+            tests/test_cross_model.py \
+            tests/test_mira_mcp.py
+
+      - name: Set up Node & verify dashboard UI build
+        if: env.UP_TO_DATE == 'false' && env.MERGED == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: ui/mira/package-lock.json
+
+      - name: Build dashboard UI
+        if: env.UP_TO_DATE == 'false' && env.MERGED == 'true'
+        working-directory: ui/mira
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Prepare update PR (never auto-merged or auto-deployed)
+        if: env.UP_TO_DATE == 'false' && env.MERGED == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REF: ${{ github.event.inputs.upstream_ref || 'main' }}
+        run: |
+          if git ls-remote --exit-code --heads origin "$SYNC_BRANCH" >/dev/null 2>&1; then
+            echo "Sync branch $SYNC_BRANCH already exists on origin; skipping push."
+          else
+            git push -u origin "$SYNC_BRANCH"
+          fi
+          if [ -n "$(gh pr list --head "$SYNC_BRANCH" --state open --json number --jq '.[].number')" ]; then
+            echo "Open sync PR for $SYNC_BRANCH already exists."
+          else
+            PR_BODY=$(printf '%s\n\n%s\n\n%s\n' \
+              "Automated upstream compatibility check against \`miracodeai/mira@${UPSTREAM_REF}\` (\`${UPSTREAM_SHA}\`)." \
+              "All T3 Code contract tests, unit tests, lint checks, and dashboard UI builds passed." \
+              "Review and merge manually before rebuilding and deploying.")
+            gh pr create \
+              --title "chore: sync upstream miracodeai/mira (${UPSTREAM_SHA:0:7})" \
+              --head "$SYNC_BRANCH" \
+              --body "$PR_BODY"
+          fi
+
+      - name: Report merge conflict without hiding failure
+        if: env.UP_TO_DATE == 'false' && env.MERGED == 'false'
+        run: |
+          echo "::error::Upstream merge conflict detected against miracodeai/mira (${UPSTREAM_SHA}). Conflicting files:"
+          cat conflicts.txt
+          exit 1

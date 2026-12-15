@@ -137,6 +137,18 @@ class BaseProvider(abc.ABC):
         """Remove a label from a pull request."""
         return
 
+    async def add_pr_reaction(self, pr_info: PRInfo, reaction: str) -> None:
+        """Add an emoji reaction (e.g. ``"eyes"``, ``"+1"``, ``"heart"``, ``"rocket"``)
+        to the PR/MR main post. No-op default; providers override."""
+        return
+
+    async def remove_pr_reaction(
+        self, pr_info: PRInfo, reaction: str, *, bot_login: str | None = None
+    ) -> None:
+        """Remove the bot's own emoji reaction from the PR/MR main post.
+        No-op default; providers override."""
+        return
+
     async def get_file_content(self, pr_info: PRInfo, path: str, ref: str) -> str:
         """Fetch file content at a specific ref."""
         return ""

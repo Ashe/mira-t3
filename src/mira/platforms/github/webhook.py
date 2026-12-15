@@ -45,7 +45,7 @@ from mira.providers import create_provider
 
 logger = logging.getLogger(__name__)
 
-_PR_ACTIONS = {"opened", "synchronize", "reopened"}
+_PR_ACTIONS = {"opened", "synchronize", "reopened", "ready_for_review"}
 _PR_MERGE_ACTIONS = {"closed"}
 
 
@@ -476,7 +476,14 @@ async def dispatch_github_event(
     # ready/review_requested/...), independent of the review-trigger logic
     # below — so review-insights data stays current even for paused/ignored
     # PRs. Doesn't return; falls through to the review-trigger branches.
-    if event == "pull_request" and payload.get("sender", {}).get("login", "") != f"{bot_name}[bot]":
+    is_bot_merge_close = (
+        event == "pull_request"
+        and action in _PR_MERGE_ACTIONS
+        and bool(payload.get("pull_request", {}).get("merged"))
+    )
+    if event == "pull_request" and (
+        is_bot_merge_close or payload.get("sender", {}).get("login", "") != f"{bot_name}[bot]"
+    ):
         background_tasks.add_task(handle_pr_review_meta, payload, app_auth, bot_name)
 
     # A human submitted a review — capture responsiveness + the review event.
@@ -485,13 +492,7 @@ async def dispatch_github_event(
             background_tasks.add_task(handle_pull_request_review, payload, app_auth, bot_name)
         return "processing"
 
-    if (
-        event == "pull_request"
-        and action in _PR_MERGE_ACTIONS
-        and payload.get("pull_request", {}).get("merged")
-    ):
-        if payload.get("sender", {}).get("login", "") == f"{bot_name}[bot]":
-            return "ignored"
+    if is_bot_merge_close:
         background_tasks.add_task(handle_pr_merged, payload, app_auth, bot_name)
         return "processing"
 
@@ -499,6 +500,16 @@ async def dispatch_github_event(
         sender = payload.get("sender", {}).get("login", "")
         if sender == f"{bot_name}[bot]":
             logger.debug("Ignoring pull_request event from self (%s)", sender)
+            return "ignored"
+
+        # Wait until a draft PR is marked ready for review unless explicitly
+        # opted in. Manual `@bot review` comments still work on drafts.
+        if bool(payload.get("pull_request", {}).get("draft")) and not cfg.review.review_drafts:
+            logger.info(
+                "PR %s#%s skipped — PR is a draft and review.review_drafts is off",
+                payload.get("repository", {}).get("full_name", "?"),
+                payload.get("pull_request", {}).get("number", 0),
+            )
             return "ignored"
 
         # Opt out of per-push reviews: only open/reopen auto-review, later
@@ -634,6 +645,8 @@ async def handle_pull_request(
         # the review itself fails. Idempotent on every synchronize re-fire.
         _record_pr_contribution(payload, "pr_opened")
 
+        head_sha = str((pr.get("head") or {}).get("sha") or "")
+        head_branch = str((pr.get("head") or {}).get("ref") or "")
         await run_pr_review(
             provider,
             owner,
@@ -643,6 +656,8 @@ async def handle_pull_request(
             is_private,
             bot_name,
             pr_title=pr.get("title", ""),
+            head_sha=head_sha,
+            head_branch=head_branch,
         )
     except Exception as exc:
         logger.exception("Error handling pull_request event")

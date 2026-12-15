@@ -87,6 +87,8 @@ EXPECTED_ROUTES = {
     ("/api/rules/global/{rule_id}/toggle", "PATCH"),
     ("/api/settings/models", "GET"),
     ("/api/settings/models", "PUT"),
+    ("/api/settings/t3code", "PUT"),
+    ("/api/settings/t3code/status", "GET"),
     ("/api/setup/complete", "POST"),
     ("/api/setup/status", "GET"),
     ("/api/stats", "GET"),

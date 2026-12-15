@@ -26,6 +26,13 @@ class TestGetSecurityModel:
         config = LLMConfig(model="base", review_model="review")
         assert get_security_model(config) == "review"
 
+    def test_t3_routing_ignored_for_non_t3_provider(self):
+        routing = {"security": {"provider": "codex", "model": "gpt-5"}}
+        config = LLMConfig(provider="openai", model="base", t3code={"routing": routing})
+        assert get_security_model(config) == "base"
+        t3 = LLMConfig(provider="t3code", model="base", t3code={"routing": routing})
+        assert get_security_model(t3) == "codex::gpt-5"
+
     def test_falls_back_to_model(self):
         config = LLMConfig(model="base")
         assert get_security_model(config) == "base"

@@ -1,34 +1,44 @@
 """Bot @-mention matching, shared across platforms.
 
-Mira answers to two handles: the configured ``bot_name`` (what it writes in its
-own comments, e.g. ``@mira``) and its real account identity (GitHub App slug /
-GitLab bot username, e.g. ``@project_123_bot_abc``). A teammate might type
-either — the friendly name, or whatever the platform autocompletes — so command
-detection accepts both.
+Mira answers to its configured ``bot_name`` (e.g. ``@my-reviewer``), its real
+account identity (GitHub App slug / GitLab bot username), and the built-in
+``@miracodeai`` / ``@mira`` aliases so teammates are never silently ignored
+when using a custom App name or default docs handle.
 """
 
 from __future__ import annotations
 
 import re
 
+_DEFAULT_MENTION_ALIASES = ("miracodeai", "mira")
+
+
+def _mention_pattern(name: str) -> str:
+    return rf"(?<![\w.-])@{re.escape(name)}(?![\w-])"
+
 
 def mention_names(bot_name: str, bot_identity: str | None) -> list[str]:
-    """The handles to match: the configured name plus the real identity."""
-    names = [bot_name]
-    if bot_identity and bot_identity not in names:
-        names.append(bot_identity)
+    """The handles to match: configured name, real identity, and built-in aliases."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for candidate in (bot_name, bot_identity, *_DEFAULT_MENTION_ALIASES):
+        if not candidate:
+            continue
+        key = candidate.lower()
+        if key not in seen:
+            seen.add(key)
+            names.append(candidate)
     return names
 
 
 def has_mention(text: str, names: list[str]) -> bool:
-    low = text.lower()
-    return any(f"@{n.lower()}" in low for n in names)
+    return any(re.search(_mention_pattern(n), text, re.IGNORECASE) for n in names)
 
 
 def strip_mentions(text: str, names: list[str]) -> str:
     out = text
     for n in names:
-        out = re.sub(rf"@{re.escape(n)}\s*", "", out, flags=re.IGNORECASE)
+        out = re.sub(rf"{_mention_pattern(n)}[ \t]*", "", out, flags=re.IGNORECASE)
     return out.strip()
 
 
@@ -36,7 +46,7 @@ def command_after_mention(text: str, names: list[str]) -> str:
     """The first word following ``@<name>`` for any matched name (lowercased),
     or "" — e.g. "@mira review" → "review"."""
     for n in names:
-        m = re.search(rf"@{re.escape(n)}\s+(\w+)", text, re.IGNORECASE)
+        m = re.search(rf"{_mention_pattern(n)}\s+(\w+)", text, re.IGNORECASE)
         if m:
             return m.group(1).lower()
     return ""

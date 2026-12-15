@@ -282,3 +282,20 @@ class TestGetModelsSource:
         assert resp.indexing_source == "config"
         assert resp.review_model == resp.config_review_model
         assert resp.backend == "openrouter"
+
+
+class TestT3CodeSettingsValidation:
+    @pytest.mark.parametrize("bad", [{"max_concurrent_threads": 0}, {"profile": "no-such-profile"}])
+    def test_invalid_field_leaves_all_settings_untouched(self, in_memory_db: AppDatabase, bad):
+        from fastapi import HTTPException
+
+        from mira.dashboard.routers.admin import T3CodeSettingsUpdate, set_t3code_settings
+
+        body = T3CodeSettingsUpdate(
+            routing={"review": "codex::gpt-5"}, fallback_enabled=True, **bad
+        )
+        with pytest.raises(HTTPException) as exc:
+            set_t3code_settings(body, _admin_req())
+        assert exc.value.status_code == 400
+        assert not in_memory_db.get_setting("t3code_routing")
+        assert not in_memory_db.get_setting("t3code_fallback")

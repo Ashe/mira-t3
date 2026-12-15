@@ -36,9 +36,13 @@ Thumbs.db
 # Secrets — never commit these
 *.pem
 *.key
+*.token
+secrets/
+mira.t3code.yaml
 .env
 .env.*
 !.env.example
+!.env.t3code.example
 
 # Local Mira data
 # - data/app.db is the SQLite-backed app DB

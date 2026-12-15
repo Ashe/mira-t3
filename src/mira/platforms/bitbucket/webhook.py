@@ -513,6 +513,14 @@ async def dispatch_bitbucket_event(
                 dest_branch,
             )
             return "ignored"
+        if bool(pr.get("draft")) and not cfg.review.review_drafts:
+            logger.info(
+                "Bitbucket PR %s/%s#%s skipped — PR is a draft and review.review_drafts is off",
+                owner,
+                repo_name,
+                pr.get("id"),
+            )
+            return "ignored"
         head = ((pr.get("source") or {}).get("commit") or {}).get("hash", "")
         previous = state.swap_head(owner, repo_name, pr.get("id", 0), head)
         if event == "pullrequest:updated":

@@ -7,8 +7,9 @@ model there; this file picks it up automatically.
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -104,19 +105,32 @@ def estimate_indexing_cost(file_count: int, model: str) -> dict:
     }
 
 
+def _cfg_t3_route_spec(config: LLMConfig, purpose: str) -> str | None:
+    if not _is_t3_provider(config):
+        return None
+    route = config.t3code.routing.get(purpose)
+    return route.to_model_spec() if route is not None else None
+
+
 def get_indexing_model(config: LLMConfig, db_value: str | None = None) -> str:
-    """Resolve the indexing model: DB → config.indexing_model → config.model."""
+    """Resolve the indexing model: DB → config T3 routing → config.indexing_model → config.model."""
     if db_value:
         return db_value
+    routed = _cfg_t3_route_spec(config, "indexing")
+    if routed:
+        return routed
     if config.indexing_model:
         return config.indexing_model
     return config.model
 
 
 def get_review_model(config: LLMConfig, db_value: str | None = None) -> str:
-    """Resolve the review model: DB → config.review_model → config.model."""
+    """Resolve the review model: DB → config T3 routing → config.review_model → config.model."""
     if db_value:
         return db_value
+    routed = _cfg_t3_route_spec(config, "review")
+    if routed:
+        return routed
     if config.review_model:
         return config.review_model
     return config.model
@@ -127,7 +141,7 @@ def get_security_model(
     db_value: str | None = None,
     db_review_model: str | None = None,
 ) -> str:
-    """Resolve the security-pass model: DB → config.security_model → review tier.
+    """Resolve the security-pass model: DB → config T3 routing → config.security_model → review tier.
 
     The review-tier fallback includes the dashboard's review_model setting
     (``db_review_model``) — without it, an instance whose review model lives
@@ -139,6 +153,9 @@ def get_security_model(
     """
     if db_value:
         return db_value
+    routed = _cfg_t3_route_spec(config, "security")
+    if routed:
+        return routed
     if config.security_model:
         return config.security_model
     return get_review_model(config, db_review_model)
@@ -163,16 +180,118 @@ def get_review_thinking_mode(config: LLMConfig, db_value: str | None = None) -> 
     return resolved
 
 
+_T3_PROVIDER_ALIASES = frozenset({"t3code", "t3-code", "t3_code"})
+
+
+def _is_t3_provider(base: LLMConfig) -> bool:
+    return (base.provider or "").strip().lower() in _T3_PROVIDER_ALIASES
+
+
+def _load_t3_dashboard_overrides(
+    base: LLMConfig,
+    *,
+    use_dashboard: bool,
+) -> tuple[LLMConfig, dict[str, Any]]:
+    """Apply safe dashboard-stored T3 overrides (routing, opt-in fallback, concurrency).
+
+    Security boundary: endpoint, token_env, token_file, runtime_mode,
+    interaction_mode, workspace_mode, and project_id are never read from the DB.
+    """
+    if not use_dashboard or not _is_t3_provider(base):
+        return base, {}
+    try:
+        from mira.dashboard.api import _app_db
+    except Exception:
+        return base, {}
+    if _app_db is None:
+        return base, {}
+
+    t3 = base.t3code
+    t3_updates: dict[str, Any] = {}
+    db_routing: dict[str, Any] = {}
+
+    raw_routing = _app_db.get_setting("t3code_routing")
+    if raw_routing:
+        try:
+            parsed = json.loads(raw_routing)
+            if isinstance(parsed, dict):
+                db_routing = parsed
+        except Exception:
+            logger.warning("Invalid saved t3code_routing setting; ignoring.")
+
+    raw_fallback = _app_db.get_setting("t3code_fallback")
+    if raw_fallback:
+        try:
+            from mira.llm.t3code.models import T3CodeFallbackConfig
+
+            parsed_fb = json.loads(raw_fallback)
+            if isinstance(parsed_fb, dict):
+                t3_updates["fallback"] = T3CodeFallbackConfig.model_validate(parsed_fb)
+        except Exception:
+            logger.warning("Invalid saved t3code_fallback setting; ignoring.")
+
+    raw_conc = _app_db.get_setting("t3code_max_concurrent_threads")
+    if raw_conc:
+        try:
+            conc = int(raw_conc)
+            if 1 <= conc <= 20:
+                t3_updates["max_concurrent_threads"] = conc
+        except Exception:
+            logger.warning("Invalid saved t3code_max_concurrent_threads setting; ignoring.")
+
+    if t3_updates:
+        base = base.model_copy(update={"t3code": t3.model_copy(update=t3_updates)})
+    return base, db_routing
+
+
+def _resolve_db_t3_route(
+    purpose: str,
+    db_routing: dict[str, Any],
+) -> tuple[str | None, str | None, dict[str, str | bool]]:
+    """Return `(model_spec, reasoning_effort, options)` from dashboard DB routing."""
+    entry = db_routing.get(purpose)
+    if isinstance(entry, str) and entry.strip():
+        return entry.strip(), None, {}
+    if isinstance(entry, dict):
+        from mira.llm.t3code.models import T3CodeTargetRoute
+
+        try:
+            route = T3CodeTargetRoute.model_validate(entry)
+            return route.to_model_spec(), route.reasoning_effort, dict(route.options)
+        except Exception:
+            pass
+    return None, None, {}
+
+
+def _resolve_cfg_t3_route(
+    purpose: str,
+    base: LLMConfig,
+) -> tuple[str | None, str | None, dict[str, str | bool]]:
+    """Return `(model_spec, reasoning_effort, options)` from mira.yaml routing."""
+    cfg_route = base.t3code.routing.get(purpose)
+    if cfg_route is not None:
+        return cfg_route.to_model_spec(), cfg_route.reasoning_effort, dict(cfg_route.options)
+    return None, None, {}
+
+
 def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True) -> LLMConfig:
     """Return an LLMConfig with the appropriate model set for the given purpose.
 
-    Reads the DB setting first (via _app_db), falls back to config fields.
+    Precedence:
+    1. Dashboard explicit T3 Code stage route (`t3code_routing[purpose]`)
+    2. Dashboard standard model setting (`indexing_model` / `review_model` / `security_model`)
+    3. Deployment config T3 Code stage route (`llm.routing[purpose]`)
+    4. Deployment config tier fields (`indexing_model` / `review_model` / `security_model` → `model`)
+
     Logs the effective model and where it came from, so a dashboard override
     shadowing mira.yaml is visible instead of silent (issue #124).
     """
+    base, db_t3_routing = _load_t3_dashboard_overrides(base, use_dashboard=use_dashboard)
+
     db_model: str | None = None
     db_thinking: str | None = None
     db_review: str | None = None
+    db_indexing: str | None = None
     db_style: str | None = None
     db_temperature: str | None = None
     if use_dashboard:
@@ -190,34 +309,117 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
                     db_model = _app_db.get_setting("security_model")
                     db_thinking = _app_db.get_setting("review_thinking_mode")
                     db_review = _app_db.get_setting("review_model")
+                elif purpose in {"verification", "summary", "dependency", "chat"}:
+                    db_thinking = _app_db.get_setting("review_thinking_mode")
+                    db_review = _app_db.get_setting("review_model")
+                    db_indexing = _app_db.get_setting("indexing_model")
                 db_style = _app_db.get_setting("api_style")
         except Exception:
             pass  # DB not available — resolve from config fields alone
 
-    # Thinking mode only applies to reviews; other purposes leave it off.
+    if _is_t3_provider(base):
+        db_route_spec, db_route_effort, db_route_options = _resolve_db_t3_route(
+            purpose, db_t3_routing
+        )
+        cfg_route_spec, cfg_route_effort, cfg_route_options = _resolve_cfg_t3_route(purpose, base)
+        db_review_route_spec = _resolve_db_t3_route("review", db_t3_routing)[0]
+    else:
+        db_route_spec, db_route_effort, db_route_options = None, None, {}
+        cfg_route_spec, cfg_route_effort, cfg_route_options = None, None, {}
+        db_review_route_spec = None
+    effective_db_review = db_review_route_spec or db_review
+
+    # Only attach route effort/options from the layer that actually selected the model.
+    if db_route_spec:
+        active_effort: str | None = db_route_effort
+        active_options: dict[str, str | bool] = db_route_options
+    elif db_model:
+        active_effort = None
+        active_options = {}
+    elif cfg_route_spec:
+        active_effort = cfg_route_effort
+        active_options = cfg_route_options
+    else:
+        active_effort = None
+        active_options = {}
+
+    # Thinking mode only applies to reviews/security/verification; others leave it off unless routed.
     thinking_mode: str | None = None
     resolved_style = resolve_api_style(base, db_style)
     if purpose == "indexing":
-        resolved = get_indexing_model(base, db_model)
-        config_model = base.indexing_model
+        resolved = db_route_spec or db_model or cfg_route_spec or get_indexing_model(base)
+        config_model = cfg_route_spec or base.indexing_model
+        if active_effort and active_effort != "off":
+            thinking_mode = active_effort
     elif purpose == "security":
-        resolved = get_security_model(base, db_model, db_review)
-        config_model = base.security_model or base.review_model
-        thinking_mode = get_review_thinking_mode(base, db_thinking)
+        resolved = (
+            db_route_spec
+            or db_model
+            or cfg_route_spec
+            or get_security_model(base, None, effective_db_review)
+        )
+        config_model = cfg_route_spec or base.security_model or base.review_model
+        thinking_mode = (
+            (None if active_effort == "off" else active_effort)
+            if active_effort
+            else get_review_thinking_mode(base, db_thinking)
+        )
     elif purpose == "review":
-        resolved = get_review_model(base, db_model)
-        config_model = base.review_model
-        thinking_mode = get_review_thinking_mode(base, db_thinking)
+        resolved = db_route_spec or db_model or cfg_route_spec or get_review_model(base)
+        config_model = cfg_route_spec or base.review_model
+        thinking_mode = (
+            (None if active_effort == "off" else active_effort)
+            if active_effort
+            else get_review_thinking_mode(base, db_thinking)
+        )
+    elif purpose == "verification":
+        resolved = (
+            db_route_spec
+            or db_model
+            or cfg_route_spec
+            or base.verification_model
+            or get_indexing_model(base, db_indexing)
+        )
+        config_model = cfg_route_spec or base.verification_model
+        if active_effort:
+            thinking_mode = None if active_effort == "off" else active_effort
+    elif purpose == "summary":
+        resolved = (
+            db_route_spec
+            or db_model
+            or cfg_route_spec
+            or base.summary_model
+            or get_review_model(base, effective_db_review)
+        )
+        config_model = cfg_route_spec or base.summary_model
+        if active_effort:
+            thinking_mode = None if active_effort == "off" else active_effort
+    elif purpose in {"dependency", "chat"}:
+        fallback_tier = (
+            get_indexing_model(base, db_indexing)
+            if purpose == "dependency"
+            else get_review_model(base, effective_db_review)
+        )
+        resolved = db_route_spec or db_model or cfg_route_spec or fallback_tier
+        config_model = cfg_route_spec
+        if active_effort:
+            thinking_mode = None if active_effort == "off" else active_effort
     else:
         return base.model_copy(update={"reasoning_effort": None, "api_style": resolved_style})
 
-    source = "dashboard setting" if db_model else ("mira.yaml" if config_model else "default")
+    source = (
+        "dashboard setting"
+        if (db_route_spec or db_model)
+        else ("mira.yaml" if config_model else "default")
+    )
     logger.info("%s model: %s (source: %s)", purpose.capitalize(), resolved, source)
     return base.model_copy(
         update={
             "model": resolved,
             "reasoning_effort": thinking_mode,
             "api_style": resolved_style,
+            "t3code_options": active_options,
+            "t3code_purpose": purpose,
             "indexing_temperature": (
                 resolve_indexing_temperature(base, db_temperature)[0]
                 if purpose == "indexing"

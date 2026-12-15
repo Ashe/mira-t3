@@ -547,6 +547,35 @@ class GitLabProvider(BaseProvider):
     async def remove_label(self, pr_info: PRInfo, label: str) -> None:
         await self._request("PUT", self._mr(pr_info), data={"remove_labels": label})
 
+    async def add_pr_reaction(self, pr_info: PRInfo, reaction: str) -> None:
+        name = {"+1": "thumbsup"}.get(reaction, reaction)
+        await self._request(
+            "POST",
+            f"{self._mr(pr_info)}/award_emoji",
+            json={"name": name},
+            ok=(200, 201, 404),
+        )
+
+    async def remove_pr_reaction(
+        self, pr_info: PRInfo, reaction: str, *, bot_login: str | None = None
+    ) -> None:
+        name = {"+1": "thumbsup"}.get(reaction, reaction)
+        bot_identities = {n for n in (await self._self_username(), bot_login) if n}
+        if not bot_identities:
+            return
+        awards = await self._paginate(f"{self._mr(pr_info)}/award_emoji")
+        for award in awards:
+            if award.get("name") != name:
+                continue
+            author = (award.get("user") or {}).get("username") or ""
+            award_id = award.get("id")
+            if award_id and author in bot_identities:
+                await self._request(
+                    "DELETE",
+                    f"{self._mr(pr_info)}/award_emoji/{award_id}",
+                    ok=(200, 204, 404),
+                )
+
 
 def _next_link(link_header: str) -> str | None:
     """Extract the rel="next" URL from a Link header."""
