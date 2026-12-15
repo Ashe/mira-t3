@@ -145,6 +145,8 @@ CI_POLL_SECONDS = 30.0
 # One background CI wait per PR, keyed by "owner/repo#number"; a newer one replaces it.
 # shortcut: waits live in memory and are lost on restart; re-check on CI webhooks if that matters.
 _ci_waits: dict[str, asyncio.Task[None]] = {}
+# Bumped on every evaluation; only the newest evaluation of a PR may start or keep a wait.
+_ci_generation: dict[str, int] = {}
 
 
 async def maybe_run_auto_merge(
@@ -166,10 +168,16 @@ async def maybe_run_auto_merge(
     finishes (up to ``auto_merge.ci_wait_minutes``) so a 5/5 review does not miss the merge.
     """
     # The newest evaluation owns the PR: drop any wait still holding an older review result.
-    key = f"{owner}/{repo}#{number}"
+    key = f"{platform}:{owner}/{repo}#{number}"
+    generation = _ci_generation.get(key, 0) + 1
+    _ci_generation[key] = generation
     previous = _ci_waits.pop(key, None)
     if previous is not None and not previous.done():
         previous.cancel()
+
+    def is_current() -> bool:
+        return _ci_generation.get(key) == generation
+
     if config.auto_merge.enabled is not True or platform != "github":
         return
 
@@ -201,7 +209,7 @@ async def maybe_run_auto_merge(
             while (remaining := deadline - loop.time()) > 0:
                 # The last sleep ends at the deadline, so the final check runs right then.
                 await asyncio.sleep(min(CI_POLL_SECONDS, remaining))
-                if not (await attempt()).ci_pending:
+                if not is_current() or not (await attempt()).ci_pending:
                     return
             logger.info("Auto-merge gave up waiting for CI on %s", pr_url)
         except Exception as exc:
@@ -212,7 +220,8 @@ async def maybe_run_auto_merge(
     except Exception as exc:
         logger.warning("Auto-merge evaluation failed for %s: %s", pr_url, exc)
         return
-    if outcome.ci_pending and config.auto_merge.ci_wait_minutes > 0:
+    # A newer evaluation that started while this one awaited owns the PR now.
+    if outcome.ci_pending and config.auto_merge.ci_wait_minutes > 0 and is_current():
         logger.info("Auto-merge waiting for CI on %s", pr_url)
         task = asyncio.create_task(wait_for_ci())
         _ci_waits[key] = task

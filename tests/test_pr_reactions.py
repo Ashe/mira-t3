@@ -587,7 +587,7 @@ async def test_auto_merge_does_not_wait_on_failed_ci() -> None:
             platform="github",
         )
     assert mock_merge.await_count == 1
-    assert "acme/app#1" not in reactions._ci_waits or reactions._ci_waits == waits_before
+    assert "github:acme/app#1" not in reactions._ci_waits or reactions._ci_waits == waits_before
 
 
 @pytest.mark.asyncio
@@ -613,9 +613,9 @@ async def test_new_ci_wait_replaces_the_previous_one_for_the_same_pr(
     }
     with patch("mira.core.auto_merge.maybe_auto_merge", AsyncMock(return_value=pending)):
         await reactions.maybe_run_auto_merge(**kwargs)
-        first = reactions._ci_waits["acme/dup#9"]
+        first = reactions._ci_waits["github:acme/dup#9"]
         await reactions.maybe_run_auto_merge(**kwargs)
-        second = reactions._ci_waits["acme/dup#9"]
+        second = reactions._ci_waits["github:acme/dup#9"]
         await asyncio.sleep(0)
         assert first is not second
         assert first.cancelled()
@@ -648,11 +648,11 @@ async def test_ineligible_rerun_cancels_an_older_ci_wait(monkeypatch: pytest.Mon
         "mira.core.auto_merge.maybe_auto_merge", AsyncMock(side_effect=[pending, low_score])
     ):
         await reactions.maybe_run_auto_merge(**kwargs)
-        waiting = reactions._ci_waits["acme/stale#3"]
+        waiting = reactions._ci_waits["github:acme/stale#3"]
         await reactions.maybe_run_auto_merge(**kwargs)
         await asyncio.sleep(0)
     assert waiting.cancelled()
-    assert "acme/stale#3" not in reactions._ci_waits
+    assert "github:acme/stale#3" not in reactions._ci_waits
 
 
 @pytest.mark.asyncio
@@ -681,3 +681,71 @@ async def test_ci_wait_runs_a_final_check_at_the_deadline(monkeypatch: pytest.Mo
         )
         await asyncio.gather(*list(reactions._ci_waits.values()))
     assert mock_merge.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_older_overlapping_evaluation_cannot_start_a_wait() -> None:
+    from mira.fork import reactions
+
+    release_old = asyncio.Event()
+    pending = AutoMergeOutcome(eligible=False, reason="still in_progress", ci_pending=True)
+    low_score = AutoMergeOutcome(eligible=False, reason="confidence score 4/5 below required 5/5")
+    calls = 0
+
+    async def fake_merge(**_kwargs: Any) -> AutoMergeOutcome:
+        nonlocal calls
+        calls += 1
+        if calls == 1:  # older evaluation: still checking when the newer one finishes
+            await release_old.wait()
+            return pending
+        return low_score
+
+    cfg = MiraConfig(auto_merge=AutoMergeConfig(enabled=True, ci_wait_minutes=5))
+    kwargs: dict[str, Any] = {
+        "config": cfg,
+        "provider": _RecordingProvider(),
+        "owner": "acme",
+        "repo": "race",
+        "number": 5,
+        "pr_url": "https://github.com/acme/race/pull/5",
+        "head_sha": "abc12345",
+        "result": _result(5),
+        "bot_name": "mira-bot",
+        "platform": "github",
+    }
+    with patch("mira.core.auto_merge.maybe_auto_merge", side_effect=fake_merge):
+        older = asyncio.create_task(reactions.maybe_run_auto_merge(**kwargs))
+        await asyncio.sleep(0)
+        await reactions.maybe_run_auto_merge(**kwargs)
+        release_old.set()
+        await older
+    assert "github:acme/race#5" not in reactions._ci_waits
+
+
+@pytest.mark.asyncio
+async def test_ci_wait_key_includes_the_forge(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mira.fork import reactions
+
+    monkeypatch.setattr(reactions, "CI_POLL_SECONDS", 3600)
+    pending = AutoMergeOutcome(eligible=False, reason="still in_progress", ci_pending=True)
+    cfg = MiraConfig(auto_merge=AutoMergeConfig(enabled=True, ci_wait_minutes=5))
+    common: dict[str, Any] = {
+        "config": cfg,
+        "provider": _RecordingProvider(),
+        "owner": "acme",
+        "repo": "multi",
+        "number": 6,
+        "pr_url": "https://example.test/acme/multi/6",
+        "head_sha": "abc12345",
+        "result": _result(5),
+        "bot_name": "mira-bot",
+    }
+    with patch("mira.core.auto_merge.maybe_auto_merge", AsyncMock(return_value=pending)):
+        await reactions.maybe_run_auto_merge(platform="github", **common)
+        github_wait = reactions._ci_waits["github:acme/multi#6"]
+        await reactions.maybe_run_auto_merge(platform="gitlab", **common)
+        await asyncio.sleep(0)
+    assert not github_wait.cancelled()
+    github_wait.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await github_wait
