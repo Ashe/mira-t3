@@ -165,6 +165,11 @@ async def maybe_run_auto_merge(
     If CI is the only blocker and still running, re-check in the background until it
     finishes (up to ``auto_merge.ci_wait_minutes``) so a 5/5 review does not miss the merge.
     """
+    # The newest evaluation owns the PR: drop any wait still holding an older review result.
+    key = f"{owner}/{repo}#{number}"
+    previous = _ci_waits.pop(key, None)
+    if previous is not None and not previous.done():
+        previous.cancel()
     if config.auto_merge.enabled is not True or platform != "github":
         return
 
@@ -194,9 +199,8 @@ async def maybe_run_auto_merge(
         try:
             loop = asyncio.get_running_loop()
             while (remaining := deadline - loop.time()) > 0:
+                # The last sleep ends at the deadline, so the final check runs right then.
                 await asyncio.sleep(min(CI_POLL_SECONDS, remaining))
-                if loop.time() >= deadline:
-                    break
                 if not (await attempt()).ci_pending:
                     return
             logger.info("Auto-merge gave up waiting for CI on %s", pr_url)
@@ -210,10 +214,6 @@ async def maybe_run_auto_merge(
         return
     if outcome.ci_pending and config.auto_merge.ci_wait_minutes > 0:
         logger.info("Auto-merge waiting for CI on %s", pr_url)
-        key = f"{owner}/{repo}#{number}"
-        previous = _ci_waits.get(key)
-        if previous is not None and not previous.done():
-            previous.cancel()
         task = asyncio.create_task(wait_for_ci())
         _ci_waits[key] = task
 

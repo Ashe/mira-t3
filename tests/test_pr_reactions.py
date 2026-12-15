@@ -622,3 +622,62 @@ async def test_new_ci_wait_replaces_the_previous_one_for_the_same_pr(
         second.cancel()
         with pytest.raises(asyncio.CancelledError):
             await second
+
+
+@pytest.mark.asyncio
+async def test_ineligible_rerun_cancels_an_older_ci_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mira.fork import reactions
+
+    monkeypatch.setattr(reactions, "CI_POLL_SECONDS", 3600)
+    pending = AutoMergeOutcome(eligible=False, reason="still in_progress", ci_pending=True)
+    low_score = AutoMergeOutcome(eligible=False, reason="confidence score 4/5 below required 5/5")
+    cfg = MiraConfig(auto_merge=AutoMergeConfig(enabled=True, ci_wait_minutes=5))
+    kwargs: dict[str, Any] = {
+        "config": cfg,
+        "provider": _RecordingProvider(),
+        "owner": "acme",
+        "repo": "stale",
+        "number": 3,
+        "pr_url": "https://github.com/acme/stale/pull/3",
+        "head_sha": "abc12345",
+        "result": _result(5),
+        "bot_name": "mira-bot",
+        "platform": "github",
+    }
+    with patch(
+        "mira.core.auto_merge.maybe_auto_merge", AsyncMock(side_effect=[pending, low_score])
+    ):
+        await reactions.maybe_run_auto_merge(**kwargs)
+        waiting = reactions._ci_waits["acme/stale#3"]
+        await reactions.maybe_run_auto_merge(**kwargs)
+        await asyncio.sleep(0)
+    assert waiting.cancelled()
+    assert "acme/stale#3" not in reactions._ci_waits
+
+
+@pytest.mark.asyncio
+async def test_ci_wait_runs_a_final_check_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mira.fork import reactions
+
+    # Budget shorter than one poll: the only re-check must still happen, at the deadline.
+    monkeypatch.setattr(reactions, "CI_POLL_SECONDS", 60)
+    pending = AutoMergeOutcome(eligible=False, reason="still in_progress", ci_pending=True)
+    merged = AutoMergeOutcome(eligible=True, approved=True, merged=True)
+    mock_merge = AsyncMock(side_effect=[pending, merged])
+    cfg = MiraConfig(auto_merge=AutoMergeConfig(enabled=True, ci_wait_minutes=1))
+    cfg.auto_merge.ci_wait_minutes = 0.0005  # type: ignore[assignment]  # ~0.03s budget
+    with patch("mira.core.auto_merge.maybe_auto_merge", mock_merge):
+        await reactions.maybe_run_auto_merge(
+            config=cfg,
+            provider=_RecordingProvider(),
+            owner="acme",
+            repo="deadline",
+            number=4,
+            pr_url="https://github.com/acme/deadline/pull/4",
+            head_sha="abc12345",
+            result=_result(5),
+            bot_name="mira-bot",
+            platform="github",
+        )
+        await asyncio.gather(*list(reactions._ci_waits.values()))
+    assert mock_merge.await_count == 2
