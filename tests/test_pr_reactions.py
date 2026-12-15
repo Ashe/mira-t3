@@ -770,3 +770,36 @@ async def test_disabled_auto_merge_keeps_no_generation_entry() -> None:
         platform="github",
     )
     assert "github:acme/off#8" not in reactions._ci_generation
+
+
+@pytest.mark.asyncio
+async def test_cancelled_evaluation_keeps_no_generation_entry() -> None:
+    from mira.fork import reactions
+
+    started = asyncio.Event()
+
+    async def hang(**_kwargs: Any) -> AutoMergeOutcome:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    with patch("mira.core.auto_merge.maybe_auto_merge", side_effect=hang):
+        task = asyncio.create_task(
+            reactions.maybe_run_auto_merge(
+                config=MiraConfig(auto_merge=AutoMergeConfig(enabled=True)),
+                provider=_RecordingProvider(),
+                owner="acme",
+                repo="cancel",
+                number=10,
+                pr_url="https://github.com/acme/cancel/pull/10",
+                head_sha="abc12345",
+                result=_result(5),
+                bot_name="mira-bot",
+                platform="github",
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert "github:acme/cancel#10" not in reactions._ci_generation

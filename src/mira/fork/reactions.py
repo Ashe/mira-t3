@@ -224,6 +224,9 @@ async def maybe_run_auto_merge(
 
     try:
         outcome = await attempt()
+    except asyncio.CancelledError:
+        release()
+        raise
     except Exception as exc:
         logger.warning("Auto-merge evaluation failed for %s: %s", pr_url, exc)
         release()
