@@ -215,57 +215,23 @@ def review(
             trust_execution_settings=trust_execution_settings,
             use_dashboard=use_dashboard,
         )
-        profile_name = config.review.profile
-        if isinstance(profile_name, str) and profile_name.strip():
-            from mira.llm.t3code.profiles import apply_review_profile
+        from mira.llm.t3code.profiles import apply_profile_with_cli_overrides
 
-            config = apply_review_profile(config, profile_name)
-            cli_only = {k: v for k, v in overrides.items() if k != "review.profile"}
-            if cli_only:
-                # Re-apply explicit CLI flags on top of profile defaults.
-                rev_upd = {
-                    k.split(".", 1)[1]: v for k, v in cli_only.items() if k.startswith("review.")
-                }
-                flt_upd = {
-                    k.split(".", 1)[1]: v for k, v in cli_only.items() if k.startswith("filter.")
-                }
-                llm_upd = {
-                    k.split(".", 1)[1]: v for k, v in cli_only.items() if k.startswith("llm.")
-                }
-                config = config.model_copy(
-                    update={
-                        "review": config.review.model_copy(update=rev_upd)
-                        if rev_upd
-                        else config.review,
-                        "filter": config.filter.model_copy(update=flt_upd)
-                        if flt_upd
-                        else config.filter,
-                        "llm": config.llm.model_copy(update=llm_upd) if llm_upd else config.llm,
-                    }
-                )
+        config = apply_profile_with_cli_overrides(config, overrides)
     except (MiraError, ValueError) as e:
         raise click.ClickException(str(e)) from e
 
     from mira.dashboard.models_config import llm_config_for
-    from mira.platforms.handlers import _has_stage_route
+    from mira.fork.stage_routing import optional_stage_llms
 
     llm = create_llm(llm_config_for("review", config.llm, use_dashboard=use_dashboard))
     indexing_llm = create_llm(llm_config_for("indexing", config.llm, use_dashboard=use_dashboard))
     security_llm = create_llm(llm_config_for("security", config.llm, use_dashboard=use_dashboard))
-    verification_llm = (
-        create_llm(llm_config_for("verification", config.llm, use_dashboard=use_dashboard))
-        if _has_stage_route(config, "verification", use_dashboard=use_dashboard)
-        else None
-    )
-    summary_llm = (
-        create_llm(llm_config_for("summary", config.llm, use_dashboard=use_dashboard))
-        if _has_stage_route(config, "summary", use_dashboard=use_dashboard)
-        else None
-    )
-    dependency_llm = (
-        create_llm(llm_config_for("dependency", config.llm, use_dashboard=use_dashboard))
-        if _has_stage_route(config, "dependency", use_dashboard=use_dashboard)
-        else None
+    stage_llms = optional_stage_llms(
+        config,
+        create_llm=create_llm,
+        stage_config=lambda stage: llm_config_for(stage, config.llm, use_dashboard=use_dashboard),
+        use_dashboard=use_dashboard,
     )
 
     git_token = token or github_token
@@ -303,9 +269,7 @@ def review(
         dry_run=dry_run,
         indexing_llm=indexing_llm,
         security_llm=security_llm,
-        verification_llm=verification_llm,
-        summary_llm=summary_llm,
-        dependency_llm=dependency_llm,
+        **stage_llms,
     )
 
     try:
@@ -655,195 +619,8 @@ def backfill_contributors(
         click.echo(f"Backfill complete: {totals}")
 
 
-@main.command("t3-auth")
-@click.option(
-    "--endpoint",
-    envvar="MIRA_T3CODE_ENDPOINT",
-    default="http://127.0.0.1:3773/mcp",
-    show_default=True,
-    help="T3 Code server origin or /mcp URL.",
-)
-@click.option(
-    "--approval-code",
-    default=None,
-    help="Optional one-time T3 Code approval code (e.g. AUTO-... or EDITS-...) for headless setup.",
-)
-@click.option(
-    "--access",
-    type=click.Choice(
-        ["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"]
-    ),
-    default="auto",
-    show_default=True,
-    help="Requested MCP client access ceiling when using --approval-code.",
-)
-@click.option(
-    "--token-file",
-    default=None,
-    help="Write the issued mcp-client Bearer token to this file with 0600 permissions.",
-)
-def t3_auth(
-    endpoint: str,
-    approval_code: str | None,
-    access: str,
-    token_file: str | None,
-) -> None:
-    """Authorize Mira as a least-privilege MCP OAuth 2.1 client of T3 Code."""
-    from mira.llm.t3code.oauth import (
-        authorize_interactive,
-        authorize_with_approval_code,
-        write_token_file,
-    )
+# Fork-only commands (t3-auth, t3-status, mcp) live in mira.fork.cli.
+from mira.fork.cli import FORK_COMMANDS  # noqa: E402
 
-    try:
-        if approval_code:
-            result = asyncio.run(
-                authorize_with_approval_code(endpoint, approval_code=approval_code, access=access)
-            )
-        else:
-            result = asyncio.run(
-                authorize_interactive(
-                    endpoint,
-                    on_authorize_url=lambda url: click.echo(
-                        f"Open this URL in your browser to approve Mira in T3 Code:\n  {url}\n"
-                    ),
-                )
-            )
-    except Exception as exc:
-        raise click.ClickException(f"T3 Code OAuth failed: {exc}") from None
-
-    if token_file:
-        try:
-            saved = write_token_file(token_file, result.access_token)
-        except OSError as exc:
-            raise click.ClickException(
-                f"Authorized, but could not save the token to {token_file}: {exc.strerror or exc}"
-            ) from None
-        click.echo(f"Saved T3 Code MCP OAuth token (0600) to {saved}")
-    else:
-        click.echo("Authorization succeeded. Export this token for Mira:")
-        click.echo(f"export MIRA_T3CODE_TOKEN={result.access_token}")
-
-
-@main.command("t3-status")
-@click.option("--config", "config_path", default=None, help="Path to mira.yaml")
-@click.option("--endpoint", envvar="MIRA_T3CODE_ENDPOINT", default=None, help="T3 Code /mcp URL")
-@click.option("--search", default=None, help="Optional model search filter (e.g. opencode, claude)")
-@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON")
-def t3_status(
-    config_path: str | None,
-    endpoint: str | None,
-    search: str | None,
-    as_json: bool,
-) -> None:
-    """Inspect T3 Code MCP connectivity, discovered providers, models, and options."""
-    from mira.llm.t3code.provider import T3CodeProvider
-
-    overrides: dict[str, object] = {"llm.provider": "t3code"}
-    if endpoint:
-        overrides["llm.t3code.endpoint"] = endpoint
-    try:
-        cfg = load_config(
-            config_path=config_path,
-            overrides=overrides,
-            trust_execution_settings=config_path is not None,  # cwd .mira.yaml is untrusted
-            use_dashboard=False,
-        )
-    except MiraError as exc:
-        raise click.ClickException(str(exc)) from None
-    provider = T3CodeProvider(cfg.llm)
-
-    async def _probe() -> dict[str, object]:
-        async with provider._make_client() as client:
-            env_info = await client.get_environment(environment_id=cfg.llm.t3code.environment_id)
-            snap = await client.discover_capabilities(
-                search=search, environment_id=cfg.llm.t3code.environment_id
-            )
-        return {
-            "connected": True,
-            "endpoint": cfg.llm.t3code.endpoint,
-            "environment": env_info,
-            "runtime_mode_ceiling": snap.runtime_mode,
-            "interaction_mode_ceiling": snap.interaction_mode,
-            "providers": [
-                {
-                    "id": p.provider_instance_id,
-                    "driver": p.driver_kind,
-                    "display_name": p.display_name,
-                    "available": p.available,
-                    "constraints": list(p.constraints),
-                    "runtime_modes": list(p.supported_runtime_modes()),
-                    "omitted_models": p.omitted_models,
-                    "models": [
-                        {
-                            "id": m.id,
-                            "label": m.display_label,
-                            "options": [
-                                {"id": o.id, "values": list(o.values), "default": o.default}
-                                for o in m.options
-                            ],
-                        }
-                        for m in p.models
-                    ],
-                }
-                for p in snap.providers
-            ],
-        }
-
-    try:
-        info = asyncio.run(_probe())
-    except Exception as exc:
-        raise click.ClickException(f"Could not connect to T3 Code: {exc}") from None
-
-    if as_json:
-        click.echo(json.dumps(info, indent=2))
-        return
-
-    click.echo(f"T3 Code endpoint: {info['endpoint']}")
-    click.echo(f"Mode ceiling: {info['runtime_mode_ceiling']}/{info['interaction_mode_ceiling']}")
-    for p in info["providers"]:  # type: ignore[union-attr]
-        status = "available" if p["available"] else f"unavailable ({', '.join(p['constraints'])})"
-        click.echo(f"\n- {p['display_name']} ({p['id']}) [{status}]")
-        for m in p["models"]:
-            opts = ", ".join(o["id"] for o in m["options"])
-            opt_suffix = f" [options: {opts}]" if opts else ""
-            click.echo(f"    • {p['id']}::{m['id']} ({m['label']}){opt_suffix}")
-        if p["omitted_models"]:
-            click.echo(f"    … +{p['omitted_models']} more (use --search to inspect)")
-
-
-@main.command("mcp")
-@click.option(
-    "--url",
-    envvar="MIRA_URL",
-    default="http://127.0.0.1:8000",
-    show_default=True,
-    help="Base URL of the running Mira server.",
-)
-@click.option(
-    "--username",
-    envvar="MIRA_MCP_USERNAME",
-    default="admin",
-    show_default=True,
-    help="Mira dashboard username.",
-)
-@click.option(
-    "--password-file",
-    envvar="MIRA_MCP_PASSWORD_FILE",
-    default=None,
-    help="Path to a file containing the Mira dashboard password.",
-)
-def mcp_serve(url: str, username: str, password_file: str | None) -> None:
-    """Run Mira's stdio MCP server for managing Mira from T3 Code or other MCP clients."""
-    from mira.mcp.server import run_stdio_server
-
-    try:
-        asyncio.run(
-            run_stdio_server(
-                base_url=url,
-                username=username,
-                password_file=password_file,
-            )
-        )
-    except ValueError as exc:
-        raise click.ClickException(str(exc)) from None
+for _command in FORK_COMMANDS:
+    main.add_command(_command)

@@ -174,3 +174,20 @@ def apply_review_profile(config: MiraConfig, profile_name: str | None = None) ->
             "llm": new_llm,
         }
     )
+
+
+def apply_profile_with_cli_overrides(config: Any, overrides: dict[str, Any]) -> Any:
+    """Apply `config.review.profile`, then re-apply explicit CLI flags on top of its defaults."""
+    profile_name = config.review.profile
+    if not (isinstance(profile_name, str) and profile_name.strip()):
+        return config
+    config = apply_review_profile(config, profile_name)
+    cli_only = {k: v for k, v in overrides.items() if k != "review.profile"}
+    if not cli_only:
+        return config
+    updates = {}
+    for section in ("review", "filter", "llm"):
+        upd = {k.split(".", 1)[1]: v for k, v in cli_only.items() if k.startswith(f"{section}.")}
+        if upd:
+            updates[section] = getattr(config, section).model_copy(update=upd)
+    return config.model_copy(update=updates) if updates else config

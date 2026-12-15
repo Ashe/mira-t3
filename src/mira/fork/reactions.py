@@ -1,0 +1,204 @@
+"""PR main-post reactions and the post-review auto-merge hook (fork feature).
+
+Kept out of upstream modules so syncing with miracodeai/mira stays conflict-light.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+def review_outcome_reaction(result: Any) -> str | None:
+    """Choose the PR main-post emoji reaction for a finished review.
+
+    Returns ``"heart"`` for a clean 5/5 review, ``"+1"`` for a positive but
+    imperfect review (4/5, or only suggestions/nitpicks when walkthrough is off),
+    and ``None`` for negative or incomplete reviews (<=3/5, blockers, or failed
+    chunks).
+    """
+    from mira.models import Severity
+
+    if getattr(result, "failed_chunks", None) or getattr(result, "security_failures", None):
+        return None
+
+    comments = getattr(result, "comments", None) or []
+    has_blocker = any(getattr(c, "severity", None) == Severity.BLOCKER for c in comments)
+    has_warning = any(getattr(c, "severity", None) == Severity.WARNING for c in comments)
+    if has_blocker:
+        return None
+
+    wt = getattr(result, "walkthrough", None)
+    cs = getattr(wt, "confidence_score", None) if wt is not None else None
+    score = getattr(cs, "score", None) if cs is not None else None
+    if isinstance(score, int) and not isinstance(score, bool):
+        if score >= 5 and not has_warning:
+            return "heart"
+        if score == 4:
+            return "+1"
+        return None
+
+    if has_warning:
+        return None
+    return "heart" if not comments else "+1"
+
+
+def pr_reaction_ref(
+    owner: str,
+    repo: str,
+    number: int,
+    pr_url: str,
+    *,
+    pr_title: str = "",
+    head_sha: str = "",
+    head_branch: str = "",
+) -> Any:
+    from mira.models import PRInfo
+
+    return PRInfo(
+        title=pr_title,
+        description="",
+        base_branch="",
+        head_branch=head_branch,
+        url=pr_url,
+        number=number,
+        owner=owner,
+        repo=repo,
+        head_sha=head_sha,
+    )
+
+
+async def _safe_add_reaction(provider: Any, pr_ref: Any, reaction: str) -> None:
+    fn = getattr(provider, "add_pr_reaction", None)
+    if not callable(fn):
+        return
+    try:
+        res = fn(pr_ref, reaction)
+        if inspect.isawaitable(res):
+            await res
+    except Exception as exc:
+        logger.debug("Failed to add %r reaction on %s: %s", reaction, pr_ref.url, exc)
+
+
+async def _safe_remove_reaction(
+    provider: Any, pr_ref: Any, reaction: str, *, bot_name: str
+) -> None:
+    fn = getattr(provider, "remove_pr_reaction", None)
+    if not callable(fn):
+        return
+    try:
+        res = fn(pr_ref, reaction, bot_login=bot_name)
+        if inspect.isawaitable(res):
+            await res
+    except Exception as exc:
+        logger.debug("Failed to remove %r reaction on %s: %s", reaction, pr_ref.url, exc)
+
+
+async def react_review_started(provider: Any, pr_ref: Any, *, bot_name: str, enabled: bool) -> None:
+    if not enabled:
+        return
+    await asyncio.gather(
+        _safe_add_reaction(provider, pr_ref, "eyes"),
+        _safe_remove_reaction(provider, pr_ref, "+1", bot_name=bot_name),
+        _safe_remove_reaction(provider, pr_ref, "heart", bot_name=bot_name),
+        return_exceptions=True,
+    )
+
+
+async def react_review_finished(
+    provider: Any, pr_ref: Any, result: Any, *, bot_name: str, enabled: bool
+) -> None:
+    if not enabled:
+        return
+    outcome = review_outcome_reaction(result)
+    tasks = [_safe_remove_reaction(provider, pr_ref, "eyes", bot_name=bot_name)]
+    if outcome == "heart":
+        tasks.append(_safe_add_reaction(provider, pr_ref, "heart"))
+        tasks.append(_safe_remove_reaction(provider, pr_ref, "+1", bot_name=bot_name))
+    elif outcome == "+1":
+        tasks.append(_safe_add_reaction(provider, pr_ref, "+1"))
+        tasks.append(_safe_remove_reaction(provider, pr_ref, "heart", bot_name=bot_name))
+    else:
+        tasks.append(_safe_remove_reaction(provider, pr_ref, "+1", bot_name=bot_name))
+        tasks.append(_safe_remove_reaction(provider, pr_ref, "heart", bot_name=bot_name))
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def react_review_failed(provider: Any, pr_ref: Any, *, bot_name: str, enabled: bool) -> None:
+    if not enabled:
+        return
+    await _safe_remove_reaction(provider, pr_ref, "eyes", bot_name=bot_name)
+
+
+async def react_pr_merged(provider: Any, pr_ref: Any, *, enabled: bool) -> None:
+    if not enabled:
+        return
+    await _safe_add_reaction(provider, pr_ref, "rocket")
+
+
+async def maybe_run_auto_merge(
+    *,
+    config: Any,
+    provider: Any,
+    owner: str,
+    repo: str,
+    number: int,
+    pr_url: str,
+    head_sha: str,
+    result: Any,
+    bot_name: str,
+    platform: str,
+) -> None:
+    """Evaluate deployment-only safe auto-approve/auto-merge after a completed review."""
+    if config.auto_merge.enabled is not True or platform != "github":
+        return
+    try:
+        from mira.core.auto_merge import maybe_auto_merge
+
+        outcome = await maybe_auto_merge(
+            cfg=config.auto_merge,
+            provider=provider,
+            owner=owner,
+            repo=repo,
+            number=number,
+            pr_url=pr_url,
+            head_sha=head_sha,
+            result=result,
+            bot_name=bot_name,
+            platform=platform,
+            reviewer_label=result.reviewer_label,
+        )
+        if outcome.merged:
+            pr_ref = pr_reaction_ref(owner, repo, number, pr_url, head_sha=head_sha)
+            await react_pr_merged(provider, pr_ref, enabled=config.review.pr_reactions is True)
+    except Exception as exc:
+        logger.warning("Auto-merge evaluation failed for %s: %s", pr_url, exc)
+
+
+class ReviewReactions:
+    """Reaction lifecycle for one review: started, then finished or failed."""
+
+    def __init__(self, provider: Any, pr_ref: Any, config: Any, bot_name: str) -> None:
+        self.provider = provider
+        self.pr_ref = pr_ref
+        self.bot_name = bot_name
+        self.enabled = config.review.pr_reactions is True
+
+    async def started(self) -> None:
+        await react_review_started(
+            self.provider, self.pr_ref, bot_name=self.bot_name, enabled=self.enabled
+        )
+
+    async def finished(self, result: Any) -> None:
+        await react_review_finished(
+            self.provider, self.pr_ref, result, bot_name=self.bot_name, enabled=self.enabled
+        )
+
+    async def failed(self) -> None:
+        await react_review_failed(
+            self.provider, self.pr_ref, bot_name=self.bot_name, enabled=self.enabled
+        )

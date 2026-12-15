@@ -1,0 +1,43 @@
+"""Config models for fork-only features, re-exported from mira.config."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class AutoMergeConfig(BaseModel):
+    """Deployment-only Greptile-style safe auto-approve and auto-merge policy.
+
+    Strictly opt-in (``enabled: false`` by default) and stripped from untrusted
+    per-repository ``.mira.yaml`` overlays so a PR branch can never enable or
+    loosen its own merge rules.
+    """
+
+    enabled: bool = False
+    approve: bool = True
+    approve_message: str = (
+        "Auto-approved by [Mira](https://miracode.ai/) "
+        "({model}, confidence {score}/5, 0 issues found)."
+    )
+    merge: bool = True
+    method: Literal["merge", "squash", "rebase"] = "merge"
+    min_confidence: int = Field(default=5, ge=1, le=5)
+    require_walkthrough: bool = True
+    allow_suggestions: bool = False
+    allow_forks: bool = False
+    require_ci_success: bool = True
+    repos: list[str] = Field(default_factory=list)
+    allowed_authors: list[str] = Field(default_factory=list)
+    block_labels: list[str] = Field(
+        default_factory=lambda: ["do-not-merge", "manual-review", "wip", "mira-paused"]
+    )
+    exclude_paths: list[str] = Field(
+        default_factory=lambda: [
+            ".github/workflows/**",
+            ".mira.yaml",
+            ".mira.yml",
+            "**/migrations/**",
+        ]
+    )

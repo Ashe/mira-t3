@@ -642,54 +642,11 @@ class ReviewEngine:
         return " ".join(self.config.review.walkthrough_title.split()) or "Mira PR Walkthrough"
 
     def _reviewer_attribution(self) -> tuple[str, str]:
-        """Return (short_primary_label, walkthrough_footer_label) for the active reviewer LLM."""
-        from mira.llm.t3code.cross_model import format_short_model_label
+        from mira.fork.attribution import reviewer_attribution
 
-        def _extract(llm_obj: object) -> str:
-            ran = getattr(llm_obj, "completed_models", None)
-            if isinstance(ran, list) and ran:
-                # A chunked review can fall back on some chunks only: name every model.
-                labels = [
-                    format_short_model_label(m, e if isinstance(e, str) and e.strip() else None)
-                    for m, e in ran
-                ]
-                return " + ".join(dict.fromkeys(label for label in labels if label))
-            cfg = getattr(llm_obj, "config", None)
-            if cfg is None:
-                return ""
-            model = getattr(cfg, "model", "")
-            if not isinstance(model, str) or not model.strip():
-                return ""
-            raw_opts = getattr(cfg, "t3code_options", None)
-            opts = raw_opts if isinstance(raw_opts, dict) else {}
-            raw_prov = getattr(cfg, "provider", "")
-            prov = raw_prov.strip().lower() if isinstance(raw_prov, str) else ""
-            if prov in {"t3code", "t3-code", "t3_code"}:
-                effort = (
-                    opts.get("reasoningEffort")
-                    or opts.get("effort")
-                    or opts.get("thought_level")
-                    or opts.get("variant")
-                    or getattr(cfg, "reasoning_effort", None)
-                )
-            else:
-                effort = (
-                    opts.get("reasoningEffort")
-                    or opts.get("effort")
-                    or getattr(cfg, "reasoning_effort", None)
-                    or getattr(cfg, "review_reasoning_effort", None)
-                )
-            effort_str = effort if isinstance(effort, str) and effort.strip() else None
-            return format_short_model_label(model, effort_str)
-
-        primary = _extract(self.llm)
-        if not primary:
-            return ("", "")
-        if self.config.review.security_pass and self.security_llm is not None:
-            sec = _extract(self.security_llm)
-            if sec and sec != primary:
-                return (primary, f"Reviewed by {primary} · Security by {sec}")
-        return (primary, f"Reviewed by {primary}")
+        return reviewer_attribution(
+            self.llm, self.security_llm, security_pass=self.config.review.security_pass
+        )
 
     async def _post_placeholder_comment(self, pr_info: PRInfo) -> int | None:
         """Post an immediate 'Reviewing this PR...' comment and return its ID.
@@ -2651,27 +2608,15 @@ class ReviewEngine:
         )
 
     def _collect_t3_sessions(self) -> list[dict]:
-        """Gather deduplicated T3 Code thread execution records across stage LLMs."""
-        seen_threads: set[str] = set()
-        records: list[dict] = []
-        stage_llms = [
-            self.llm,
-            self.indexing_llm,
-            self.security_llm,
-            self.verification_llm,
-            self.summary_llm,
-            self.dependency_llm,
-        ]
-        for provider_obj in stage_llms:
-            if provider_obj is None:
-                continue
-            exec_records = getattr(provider_obj, "execution_records", None)
-            if not exec_records:
-                continue
-            for rec in exec_records:
-                key = f"{rec.thread_id}:{rec.run_id or ''}"
-                if key in seen_threads:
-                    continue
-                seen_threads.add(key)
-                records.append(rec.to_dict())
-        return records
+        from mira.fork.attribution import collect_t3_sessions
+
+        return collect_t3_sessions(
+            [
+                self.llm,
+                self.indexing_llm,
+                self.security_llm,
+                self.verification_llm,
+                self.summary_llm,
+                self.dependency_llm,
+            ]
+        )

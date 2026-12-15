@@ -12,11 +12,13 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from mira.exceptions import ConfigError
+from mira.fork.config_models import AutoMergeConfig
 from mira.llm.t3code.models import (
     T3CodeConfig,
     T3CodeFallbackConfig,
     T3CodeTargetRoute,
-    _is_local_host,
+    _is_local_host,  # hardened: rejects public IPv6 and numeric IPv4 forms
+    fold_t3code_aliases,
 )
 from mira.llm.t3code.profiles import ReviewProfileConfig
 
@@ -112,18 +114,7 @@ class LLMConfig(BaseModel):
 
     @model_validator(mode="after")
     def _fold_t3code_aliases(self) -> LLMConfig:
-        # Capture before the routing rebuild below marks every field as set.
-        nested_fallback_set = "fallback" in self.t3code.model_fields_set
-        if self.routing:
-            merged_routing = dict(self.t3code.routing)
-            for stage, route in self.routing.items():
-                merged_routing.setdefault(stage, route)
-            self.t3code = T3CodeConfig.model_validate(
-                {**self.t3code.model_dump(), "routing": merged_routing}
-            )
-        if self.fallback is not None and not nested_fallback_set:
-            self.t3code = self.t3code.model_copy(update={"fallback": self.fallback})
-        return self
+        return fold_t3code_aliases(self)
 
     @field_validator("base_url")
     @classmethod
@@ -467,42 +458,6 @@ class DatabaseConfig(BaseModel):
     url: str = ""  # empty = SQLite fallback. "postgresql://user:pass@host:5432/mira"
     admin_password: str = (
         ""  # initial admin password; empty = generated on first start, written to a 0600 file
-    )
-
-
-class AutoMergeConfig(BaseModel):
-    """Deployment-only Greptile-style safe auto-approve and auto-merge policy.
-
-    Strictly opt-in (``enabled: false`` by default) and stripped from untrusted
-    per-repository ``.mira.yaml`` overlays so a PR branch can never enable or
-    loosen its own merge rules.
-    """
-
-    enabled: bool = False
-    approve: bool = True
-    approve_message: str = (
-        "Auto-approved by [Mira](https://miracode.ai/) "
-        "({model}, confidence {score}/5, 0 issues found)."
-    )
-    merge: bool = True
-    method: Literal["merge", "squash", "rebase"] = "merge"
-    min_confidence: int = Field(default=5, ge=1, le=5)
-    require_walkthrough: bool = True
-    allow_suggestions: bool = False
-    allow_forks: bool = False
-    require_ci_success: bool = True
-    repos: list[str] = Field(default_factory=list)
-    allowed_authors: list[str] = Field(default_factory=list)
-    block_labels: list[str] = Field(
-        default_factory=lambda: ["do-not-merge", "manual-review", "wip", "mira-paused"]
-    )
-    exclude_paths: list[str] = Field(
-        default_factory=lambda: [
-            ".github/workflows/**",
-            ".mira.yaml",
-            ".mira.yml",
-            "**/migrations/**",
-        ]
     )
 
 

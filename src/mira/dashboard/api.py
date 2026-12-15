@@ -1389,6 +1389,7 @@ class TimeSeriesPoint(BaseModel):
 # repos last because its nested-owner detail route is the catch-all fallback.
 # isort: off
 import mira.dashboard.routers.admin  # noqa: E402,F401
+import mira.fork.dashboard_routes  # noqa: E402,F401
 import mira.dashboard.routers.core  # noqa: E402,F401
 import mira.dashboard.routers.relationships  # noqa: E402,F401
 import mira.dashboard.routers.rules  # noqa: E402,F401

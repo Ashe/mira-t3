@@ -199,6 +199,12 @@ Verified behaviors:
 
 ### 8.3 Upstream Maintenance, Backup & Rollback
 - **Upstream sync**: `.github/workflows/upstream-mira-sync.yml` checks `miracodeai/mira` weekly, tests merging upstream, runs `test_t3code_contract.py` + `test_t3code_provider.py` + full pytest + UI build, and opens an update PR only when green.
+- **Sync PRs skip review**: set `review.skip_branches: ["chore/upstream-sync-*"]` so Mira does not spend a full review on already-reviewed upstream code. `@bot review` still works on them.
+- **Fork layout**: fork-only code lives in its own modules so upstream merges only touch short hook lines:
+  - `src/mira/llm/t3code/`: T3 Code provider, OAuth, cross-model selection, profiles, usage probes.
+  - `src/mira/fork/`: stage routing, PR reactions and the auto-merge hook, reviewer attribution, resolved-thread prompt block, profile commands, T3 Code CLI commands, dashboard routes, model catalog, error texts, config models.
+  - `src/mira/core/auto_merge.py`, `src/mira/mcp/`, `ui/mira/src/lib/api/t3code.ts` and `ui/mira/src/components/dashboard/t3code-settings-card.tsx`.
+  - Upstream files keep only imports and calls into these. New fork features should follow the same pattern; the exceptions are changes to core behaviour, such as `core/review_status.py` stale-SHA cancellation, config fields on upstream models, and provider reaction methods.
 - **Backup**: Back up the persistent `mira_data` Docker volume (`/data/index`, containing `_app.db` and per-repo SQLite index DBs) before upgrades.
 - **Rollback**: Stop container, restore the `mira_data` snapshot, check out the previous pinned commit/tag, and run `docker compose -f docker-compose.t3code.yml up -d --build`.
 

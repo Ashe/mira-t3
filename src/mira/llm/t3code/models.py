@@ -460,3 +460,19 @@ class T3ThreadExecutionRecord:
             "duration_ms": self.duration_ms,
             "error": self.error,
         }
+
+
+def fold_t3code_aliases(cfg: Any) -> Any:
+    """Fold `llm.routing` / `llm.fallback` aliases into `llm.t3code` (LLMConfig validator body)."""
+    # Capture before the routing rebuild below marks every field as set.
+    nested_fallback_set = "fallback" in cfg.t3code.model_fields_set
+    if cfg.routing:
+        merged_routing = dict(cfg.t3code.routing)
+        for stage, route in cfg.routing.items():
+            merged_routing.setdefault(stage, route)
+        cfg.t3code = T3CodeConfig.model_validate(
+            {**cfg.t3code.model_dump(), "routing": merged_routing}
+        )
+    if cfg.fallback is not None and not nested_fallback_set:
+        cfg.t3code = cfg.t3code.model_copy(update={"fallback": cfg.fallback})
+    return cfg
