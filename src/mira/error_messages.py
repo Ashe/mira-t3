@@ -137,6 +137,72 @@ LLM_ERROR_MESSAGES: dict[str, ErrorMessage] = {
         full="Codex CLI response did not contain a JSON object: {excerpt}",
         safe="Codex CLI response did not contain a JSON object",
     ),
+    # T3 Code MCP provider errors
+    "t3code_missing_token": ErrorMessage(
+        full=(
+            "No T3 Code MCP OAuth token found. Set {token_env} in the environment "
+            "or configure llm.t3code.token_file (run `mira t3-auth` to authorize)."
+        ),
+        safe="T3 Code authentication token is not configured",
+    ),
+    "t3code_token_file_missing": ErrorMessage(
+        full="T3 Code token file not found or empty: {path}",
+        safe="T3 Code authentication token file is missing",
+    ),
+    "t3code_auth_failed": ErrorMessage(
+        full="T3 Code MCP authentication failed: {detail}",
+        safe="T3 Code authentication failed",
+    ),
+    "t3code_provider_unavailable": ErrorMessage(
+        full="T3 Code provider {provider!r} is unavailable (available: {available})",
+        safe="Requested T3 Code provider is unavailable",
+    ),
+    "t3code_model_unavailable": ErrorMessage(
+        full="T3 Code model {model!r} is unavailable on provider {provider!r}",
+        safe="Requested T3 Code model is unavailable",
+    ),
+    "t3code_launch_failed": ErrorMessage(
+        full="T3 Code failed to launch thread: {detail}",
+        safe="T3 Code failed to launch agent session",
+    ),
+    "t3code_timeout": ErrorMessage(
+        full="T3 Code thread timed out after {seconds}s",
+        safe="T3 Code agent session timed out",
+    ),
+    "t3code_needs_input": ErrorMessage(
+        full=(
+            "T3 Code thread {thread_id} paused waiting for human approval or input and was aborted"
+        ),
+        safe="T3 Code agent session required interactive approval and was aborted",
+    ),
+    "t3code_usage_limit": ErrorMessage(
+        full="T3 Code provider {provider}/{model} hit a usage or rate limit: {detail}",
+        safe="T3 Code provider reached a usage or rate limit",
+    ),
+    "t3code_run_failed": ErrorMessage(
+        full="T3 Code thread {thread_id} stopped with status {status}: {detail}",
+        safe="T3 Code agent session failed",
+    ),
+    "t3code_mcp_error": ErrorMessage(
+        full="T3 Code MCP error: {detail}",
+        safe="T3 Code MCP transport error",
+    ),
+    "t3code_empty_response": ErrorMessage(
+        full="T3 Code returned an empty assistant response",
+        safe="T3 Code returned an empty response",
+    ),
+    "t3code_non_object_json": ErrorMessage(
+        full="T3 Code response must be a JSON object, got {type}",
+        safe="T3 Code response must be a JSON object",
+    ),
+    "t3code_no_json_object": ErrorMessage(
+        full="T3 Code response did not contain a valid JSON object: {excerpt}",
+        safe="T3 Code response did not contain a valid JSON object",
+    ),
+    "t3code_schema_mismatch": ErrorMessage(
+        full="T3 Code JSON output failed schema validation: {detail}",
+        safe="T3 Code response did not match the required output schema",
+    ),
 }
 
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 import os
 from pathlib import Path
@@ -10,9 +9,16 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from mira.exceptions import ConfigError
+from mira.llm.t3code.models import (
+    T3CodeConfig,
+    T3CodeFallbackConfig,
+    T3CodeTargetRoute,
+    _is_local_host,
+)
+from mira.llm.t3code.profiles import ReviewProfileConfig
 
 logger = logging.getLogger(__name__)
 
@@ -24,18 +30,6 @@ IndexingTemperature = (
 # is accepted for backward compat with repos that committed it before the
 # 0.1.1 standardization on the .yaml extension.
 _DEFAULT_CONFIG_FILENAMES = (".mira.yaml", ".mira.yml")
-
-
-def _is_local_host(host: str) -> bool:
-    """Loopback, private/link-local IP literals, and dotless hostnames
-    (docker-compose services) — where a plain-http endpoint is legitimate."""
-    if host == "localhost" or "." not in host:
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
 class LLMConfig(BaseModel):
@@ -97,6 +91,35 @@ class LLMConfig(BaseModel):
     codex_home: str | None = None
     codex_sandbox: Literal["read-only"] = "read-only"
     codex_timeout_seconds: int = Field(default=900, gt=0)
+    # T3 Code MCP provider settings. Auth uses a dedicated least-privilege
+    # `mcp-client` OAuth token (MIRA_T3CODE_TOKEN or token_file); no LLM API keys
+    # are required for subscription-backed agents configured inside T3 Code.
+    t3code: T3CodeConfig = Field(default_factory=T3CodeConfig)
+    # Resolved per-call provider options and stage purpose for T3 Code (populated by llm_config_for).
+    t3code_options: dict[str, str | bool] = Field(default_factory=dict)
+    t3code_purpose: str = "review"
+    # Optional convenience aliases at `llm.routing` / `llm.fallback` that fold
+    # into `llm.t3code.routing` / `llm.t3code.fallback`.
+    routing: dict[str, T3CodeTargetRoute] = Field(default_factory=dict)
+    fallback: T3CodeFallbackConfig | None = None
+    # Optional dedicated model overrides for verification and summary stages.
+    verification_model: str | None = None
+    summary_model: str | None = None
+
+    @model_validator(mode="after")
+    def _fold_t3code_aliases(self) -> LLMConfig:
+        # Capture before the routing rebuild below marks every field as set.
+        nested_fallback_set = "fallback" in self.t3code.model_fields_set
+        if self.routing:
+            merged_routing = dict(self.t3code.routing)
+            for stage, route in self.routing.items():
+                merged_routing.setdefault(stage, route)
+            self.t3code = T3CodeConfig.model_validate(
+                {**self.t3code.model_dump(), "routing": merged_routing}
+            )
+        if self.fallback is not None and not nested_fallback_set:
+            self.t3code = self.t3code.model_copy(update={"fallback": self.fallback})
+        return self
 
     @field_validator("base_url")
     @classmethod
@@ -273,6 +296,9 @@ class ReviewConfig(BaseModel):
     show_unverified_findings: bool = False
     focus_only_on_problems: bool = False
     walkthrough: bool = True
+    walkthrough_title: str = "Mira PR Walkthrough"
+    show_reviewer_model: bool = False
+    fix_prompt_label: str = "Prompt for AI Agents"
     walkthrough_sequence_diagram: bool = True
     # Write an AI-generated "Summary by Mira" release-notes block into the
     # PR/MR description body. "disable" (default) = off; "append" = add/update the
@@ -386,6 +412,16 @@ class ReviewConfig(BaseModel):
     # locally before pushing — only the final diff gets reviewed.
     review_on_synchronize: bool = True
 
+    # Auto-review draft PRs on open/push. Off by default so Mira waits until
+    # the PR is marked ready for review (`ready_for_review`), while still
+    # allowing explicit `@bot review` commands on a draft.
+    review_drafts: bool = False
+
+    # Optional named review profile ("fast", "balanced", "deep", "security",
+    # or a custom profile defined in `review.profiles`).
+    profile: str | None = None
+    profiles: dict[str, ReviewProfileConfig] = Field(default_factory=dict)
+
 
 class IndexConfig(BaseModel):
     # Concurrent LLM summarization batches per repo during indexing. The
@@ -411,10 +447,47 @@ class DatabaseConfig(BaseModel):
     )
 
 
+class AutoMergeConfig(BaseModel):
+    """Deployment-only Greptile-style safe auto-approve and auto-merge policy.
+
+    Strictly opt-in (``enabled: false`` by default) and stripped from untrusted
+    per-repository ``.mira.yaml`` overlays so a PR branch can never enable or
+    loosen its own merge rules.
+    """
+
+    enabled: bool = False
+    approve: bool = True
+    approve_message: str = (
+        "Auto-approved by [Mira](https://miracode.ai/) "
+        "({model}, confidence {score}/5, 0 issues found)."
+    )
+    merge: bool = True
+    method: Literal["merge", "squash", "rebase"] = "merge"
+    min_confidence: int = Field(default=5, ge=1, le=5)
+    require_walkthrough: bool = True
+    allow_suggestions: bool = False
+    allow_forks: bool = False
+    require_ci_success: bool = True
+    repos: list[str] = Field(default_factory=list)
+    allowed_authors: list[str] = Field(default_factory=list)
+    block_labels: list[str] = Field(
+        default_factory=lambda: ["do-not-merge", "manual-review", "wip", "mira-paused"]
+    )
+    exclude_paths: list[str] = Field(
+        default_factory=lambda: [
+            ".github/workflows/**",
+            ".mira.yaml",
+            ".mira.yml",
+            "**/migrations/**",
+        ]
+    )
+
+
 class MiraConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     filter: FilterConfig = Field(default_factory=FilterConfig)
     commands: CommandsConfig = Field(default_factory=CommandsConfig)
+    auto_merge: AutoMergeConfig = Field(default_factory=AutoMergeConfig)
     review: ReviewConfig = Field(default_factory=ReviewConfig)
     index: IndexConfig = Field(default_factory=IndexConfig)
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
@@ -453,6 +526,13 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
         "codex_home",
         "codex_sandbox",
         "codex_timeout_seconds",
+        "t3code",
+        "t3code_options",
+        "t3code_purpose",
+        "routing",
+        "fallback",
+        "verification_model",
+        "summary_model",
     }
 )
 
@@ -466,9 +546,16 @@ def _strip_deployment_only_settings(overlay: dict[str, Any]) -> dict[str, Any]:
         for key in _DEPLOYMENT_ONLY_LLM_KEYS:
             cleaned_llm.pop(key, None)
         cleaned["llm"] = cleaned_llm
-    # Command authorization is deployment-controlled: a repository must not
-    # be able to widen its own command allowlist.
+    review = cleaned.get("review")
+    if isinstance(review, dict):
+        cleaned_review = dict(review)
+        cleaned_review.pop("profile", None)
+        cleaned_review.pop("profiles", None)
+        cleaned["review"] = cleaned_review
+    # Command authorization and auto-merge policy are deployment-controlled:
+    # a repository must not be able to widen its own allowlist or enable auto-merge.
     cleaned.pop("commands", None)
+    cleaned.pop("auto_merge", None)
     return cleaned
 
 
@@ -565,6 +652,16 @@ def load_config(
         data["llm"] = {"model": env_model}
     elif env_model and "model" not in data.get("llm", {}):
         data.setdefault("llm", {})["model"] = env_model
+
+    # MIRA_T3CODE_ENDPOINT explicitly overrides YAML so containers can point
+    # to host.docker.internal without editing mira.yaml.
+    env_t3_endpoint = os.environ.get("MIRA_T3CODE_ENDPOINT")
+    if env_t3_endpoint:
+        llm_dict = data.setdefault("llm", {})
+        if isinstance(llm_dict, dict):
+            t3_dict = llm_dict.setdefault("t3code", {})
+            if isinstance(t3_dict, dict):
+                t3_dict["endpoint"] = env_t3_endpoint
 
     try:
         return MiraConfig.model_validate(data)

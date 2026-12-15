@@ -52,6 +52,26 @@ class IndexingRecoveryPending(RuntimeError):
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "llm" / "prompts" / "templates"
 
+# Fatal LLM error codes that should abort repo indexing immediately instead of
+# burning retries across remaining batches.
+_FATAL_INDEXING_LLM_CODES = frozenset(
+    {
+        "t3code_usage_limit",
+        "t3code_auth_failed",
+        "t3code_missing_token",
+        "t3code_token_file_missing",
+    }
+)
+
+
+def _is_fatal_indexing_error(exc: Exception) -> bool:
+    from mira.exceptions import LLMError, NonRetriableLLMError
+
+    if isinstance(exc, NonRetriableLLMError):
+        return True
+    return isinstance(exc, LLMError) and exc.code in _FATAL_INDEXING_LLM_CODES
+
+
 # Patterns to always skip (binaries, vendored code, lock files, etc.)
 _SKIP_PATTERNS = [
     "*.lock",
@@ -349,6 +369,8 @@ async def _summarize_batch(
                 max_tokens=cap,
             )
         except Exception as exc:
+            if _is_fatal_indexing_error(exc):
+                raise
             logger.warning("LLM summarization failed for batch of %d files: %s", len(files), exc)
             return []
 
@@ -612,6 +634,14 @@ async def _index_repo(
             try:
                 results = await fut
             except Exception as exc:
+                if _is_fatal_indexing_error(exc):
+                    logger.error(
+                        "Aborting indexing for %s/%s due to fatal LLM error: %s",
+                        owner,
+                        repo,
+                        exc,
+                    )
+                    raise
                 # Skip a failed batch and keep going — one bad batch shouldn't
                 # abort the repo (and aborting leaves the other tasks burning tokens).
                 logger.warning("Skipping a summarization batch for %s/%s: %s", owner, repo, exc)
@@ -915,7 +945,7 @@ async def _summarize_directories(
                 )
                 data = json.loads(strip_think_blocks(_strip_code_fences(raw)))
             except Exception as exc:
-                if run.needs_reconciliation:
+                if run.needs_reconciliation or _is_fatal_indexing_error(exc):
                     raise
                 logger.warning("Directory batch summary failed: %s", exc)
                 return
@@ -1121,10 +1151,20 @@ async def _index_diff(
 
     if file_pairs:
         batches = _build_batches(file_pairs)
-        # Run batches concurrently — the inner semaphore caps real parallelism.
-        all_results = await asyncio.gather(
-            *(_summarize_batch(batch, llm, llm_sem) for batch in batches)
-        )
+        # Run batches concurrently and cancel remaining tasks on fatal LLM errors.
+        batch_tasks = [
+            asyncio.create_task(_summarize_batch(batch, llm, llm_sem)) for batch in batches
+        ]
+        all_results: list[list[tuple[str, str, dict[str, Any]]]] = []
+        try:
+            for fut in asyncio.as_completed(batch_tasks):
+                all_results.append(await fut)
+        finally:
+            pending = [t for t in batch_tasks if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         for results in all_results:
             if results:
                 with store.index_write(run):
@@ -1207,6 +1247,8 @@ async def _summarize_directories_selective(
                 data = json.loads(strip_think_blocks(_strip_code_fences(raw)))
                 summary_text = data.get("summary", "")
             except Exception as exc:
+                if _is_fatal_indexing_error(exc):
+                    raise
                 logger.warning("Directory summary failed for %s: %s", display_path, exc)
                 continue
         if summary_text:
