@@ -172,6 +172,8 @@ async def _check_ci_status(
     )
     if check_runs is None:
         return False, f"could not query check-runs ({err})", False
+    # A failure anywhere wins over a still-running job, so it ends any CI wait at once.
+    pending_reason = ""
     for run in check_runs:
         name = str(run.get("name") or "")
         if name == CHECK_RUN_NAME:
@@ -179,8 +181,8 @@ async def _check_ci_status(
         status = str(run.get("status") or "")
         conclusion = str(run.get("conclusion") or "")
         if status != "completed":
-            return False, f"CI check {name!r} still {status or 'pending'}", True
-        if conclusion not in _PASSING_CONCLUSIONS:
+            pending_reason = pending_reason or f"CI check {name!r} still {status or 'pending'}"
+        elif conclusion not in _PASSING_CONCLUSIONS:
             return False, f"CI check {name!r} concluded with {conclusion!r}", False
 
     contexts, err = await _fetch_paginated(
@@ -193,10 +195,13 @@ async def _check_ci_status(
         return False, f"could not query commit status ({err})", False
     for ctx in contexts:
         ctx_state = str(ctx.get("state") or "")
-        if ctx_state != "success":
-            pending = ctx_state == "pending"
-            return False, f"commit status {ctx.get('context')!r} is {ctx_state!r}", pending
+        if ctx_state == "pending":
+            pending_reason = pending_reason or f"commit status {ctx.get('context')!r} is 'pending'"
+        elif ctx_state != "success":
+            return False, f"commit status {ctx.get('context')!r} is {ctx_state!r}", False
 
+    if pending_reason:
+        return False, pending_reason, True
     return True, "ci ok", False
 
 

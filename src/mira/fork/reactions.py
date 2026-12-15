@@ -142,9 +142,9 @@ async def react_pr_merged(provider: Any, pr_ref: Any, *, enabled: bool) -> None:
 
 # Seconds between auto-merge re-checks while CI is still running.
 CI_POLL_SECONDS = 30.0
-# Keeps background CI waits referenced until they finish.
+# One background CI wait per PR, keyed by "owner/repo#number"; a newer one replaces it.
 # shortcut: waits live in memory and are lost on restart; re-check on CI webhooks if that matters.
-_ci_waits: set[asyncio.Task[None]] = set()
+_ci_waits: dict[str, asyncio.Task[None]] = {}
 
 
 async def maybe_run_auto_merge(
@@ -192,8 +192,11 @@ async def maybe_run_auto_merge(
     async def wait_for_ci() -> None:
         deadline = asyncio.get_running_loop().time() + config.auto_merge.ci_wait_minutes * 60
         try:
-            while asyncio.get_running_loop().time() < deadline:
-                await asyncio.sleep(CI_POLL_SECONDS)
+            loop = asyncio.get_running_loop()
+            while (remaining := deadline - loop.time()) > 0:
+                await asyncio.sleep(min(CI_POLL_SECONDS, remaining))
+                if loop.time() >= deadline:
+                    break
                 if not (await attempt()).ci_pending:
                     return
             logger.info("Auto-merge gave up waiting for CI on %s", pr_url)
@@ -207,9 +210,18 @@ async def maybe_run_auto_merge(
         return
     if outcome.ci_pending and config.auto_merge.ci_wait_minutes > 0:
         logger.info("Auto-merge waiting for CI on %s", pr_url)
+        key = f"{owner}/{repo}#{number}"
+        previous = _ci_waits.get(key)
+        if previous is not None and not previous.done():
+            previous.cancel()
         task = asyncio.create_task(wait_for_ci())
-        _ci_waits.add(task)
-        task.add_done_callback(_ci_waits.discard)
+        _ci_waits[key] = task
+
+        def _forget(done: asyncio.Task[None]) -> None:
+            if _ci_waits.get(key) is done:
+                del _ci_waits[key]
+
+        task.add_done_callback(_forget)
 
 
 class ReviewReactions:

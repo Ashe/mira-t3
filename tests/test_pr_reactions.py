@@ -557,7 +557,7 @@ async def test_auto_merge_waits_for_running_ci_then_merges(monkeypatch: pytest.M
         )
         # The first check returns immediately; the wait continues in the background.
         assert mock_merge.await_count == 1
-        await asyncio.gather(*list(reactions._ci_waits))
+        await asyncio.gather(*list(reactions._ci_waits.values()))
     assert mock_merge.await_count == 3
     assert ("add", "rocket") in provider.events
 
@@ -572,7 +572,7 @@ async def test_auto_merge_does_not_wait_on_failed_ci() -> None:
         )
     )
     cfg = MiraConfig(auto_merge=AutoMergeConfig(enabled=True))
-    waits_before = set(reactions._ci_waits)
+    waits_before = dict(reactions._ci_waits)
     with patch("mira.core.auto_merge.maybe_auto_merge", mock_merge):
         await reactions.maybe_run_auto_merge(
             config=cfg,
@@ -587,4 +587,38 @@ async def test_auto_merge_does_not_wait_on_failed_ci() -> None:
             platform="github",
         )
     assert mock_merge.await_count == 1
-    assert reactions._ci_waits <= waits_before
+    assert "acme/app#1" not in reactions._ci_waits or reactions._ci_waits == waits_before
+
+
+@pytest.mark.asyncio
+async def test_new_ci_wait_replaces_the_previous_one_for_the_same_pr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mira.fork import reactions
+
+    monkeypatch.setattr(reactions, "CI_POLL_SECONDS", 3600)
+    pending = AutoMergeOutcome(eligible=False, reason="still in_progress", ci_pending=True)
+    cfg = MiraConfig(auto_merge=AutoMergeConfig(enabled=True, ci_wait_minutes=5))
+    kwargs: dict[str, Any] = {
+        "config": cfg,
+        "provider": _RecordingProvider(),
+        "owner": "acme",
+        "repo": "dup",
+        "number": 9,
+        "pr_url": "https://github.com/acme/dup/pull/9",
+        "head_sha": "abc12345",
+        "result": _result(5),
+        "bot_name": "mira-bot",
+        "platform": "github",
+    }
+    with patch("mira.core.auto_merge.maybe_auto_merge", AsyncMock(return_value=pending)):
+        await reactions.maybe_run_auto_merge(**kwargs)
+        first = reactions._ci_waits["acme/dup#9"]
+        await reactions.maybe_run_auto_merge(**kwargs)
+        second = reactions._ci_waits["acme/dup#9"]
+        await asyncio.sleep(0)
+        assert first is not second
+        assert first.cancelled()
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
