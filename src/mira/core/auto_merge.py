@@ -206,6 +206,56 @@ async def _check_ci_status(
     return True, "ci ok", False
 
 
+async def _has_fix_rounds(
+    client: httpx.AsyncClient,
+    owner: str,
+    repo: str,
+    number: int,
+    bot_login: str,
+    head_sha: str,
+    base_sha: str,
+) -> bool:
+    """Return True when commits were pushed on top of the first commit the bot reviewed.
+
+    A force-push that rewrote history drops that commit from the PR, and a commit the
+    base branch already absorbed (stacked PRs) is no longer part of this PR, so both
+    keep their commits. Lookup errors fall back to False (plain merge).
+    """
+    reviews, _err = await _fetch_paginated(
+        client, f"/repos/{owner}/{repo}/pulls/{number}/reviews", params={"per_page": 100}
+    )
+    bot_norm = bot_login.removesuffix("[bot]").lower()
+    first_reviewed = next(
+        (
+            str(rev.get("commit_id"))
+            for rev in reviews or []
+            if rev.get("commit_id")
+            and str((rev.get("user") or {}).get("login") or "").removesuffix("[bot]").lower()
+            == bot_norm
+        ),
+        "",
+    )
+    if not first_reviewed or first_reviewed == head_sha:
+        return False
+    if not base_sha:
+        return False
+
+    async def compare(base: str, head: str) -> str:
+        """GitHub's status of head relative to base ("ahead", "behind", ...), or ""."""
+        try:
+            resp = await client.get(f"/repos/{owner}/{repo}/compare/{base}...{head}")
+            return str(resp.json().get("status") or "") if resp.status_code < 300 else ""
+        except (httpx.HTTPError, ValueError):
+            return ""
+
+    # Compare has no commit cap (the PR commits list stops at 250). Head "ahead" of the
+    # reviewed commit means it is still in history; a force-push makes it "diverged".
+    if await compare(first_reviewed, head_sha) != "ahead":
+        return False
+    # Reviewed commit "behind"/"identical" to base means base already contains it.
+    return await compare(base_sha, first_reviewed) in ("ahead", "diverged")
+
+
 async def _has_human_changes_requested(
     client: httpx.AsyncClient,
     owner: str,
@@ -392,6 +442,13 @@ async def maybe_auto_merge(
         )
         approved = False
         merged = False
+        method = cfg.method
+        if method == "auto":
+            base_sha = str((pr.get("base") or {}).get("sha") or "")
+            fix_rounds = await _has_fix_rounds(
+                client, owner, repo, number, bot_name, expected_sha, base_sha
+            )
+            method = "squash" if fix_rounds else "merge"
         superseded = AutoMergeOutcome(eligible=False, reason="superseded by a newer evaluation")
 
         if cfg.approve:
@@ -408,7 +465,7 @@ async def maybe_auto_merge(
             replacements = {
                 "{model}": model_label,
                 "{score}": str(score),
-                "{method}": cfg.method,
+                "{method}": method,
                 "{bot_name}": bot_name,
             }
             approve_body = re.sub(
@@ -435,19 +492,20 @@ async def maybe_auto_merge(
         if cfg.merge:
             if still_current is not None and not still_current():
                 return AutoMergeOutcome(eligible=False, approved=approved, reason=superseded.reason)
+            merge_body: dict[str, Any] = {"sha": expected_sha, "merge_method": method}
+            if method == "squash":
+                # One commit named after the PR, instead of GitHub's list of fix commits.
+                merge_body["commit_title"] = f"{pr.get('title') or ''} (#{number})".strip()
+                merge_body["commit_message"] = str(pr.get("body") or "")
             merge_resp = await client.put(
-                f"/repos/{owner}/{repo}/pulls/{number}/merge",
-                json={
-                    "sha": expected_sha,
-                    "merge_method": cfg.method,
-                },
+                f"/repos/{owner}/{repo}/pulls/{number}/merge", json=merge_body
             )
             if merge_resp.status_code < 300:
                 merged = True
                 logger.info(
                     "Auto-merged %s via %s at %s (confidence %d/5)",
                     pr_url,
-                    cfg.method,
+                    method,
                     expected_sha[:8],
                     score,
                 )

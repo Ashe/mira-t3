@@ -75,6 +75,8 @@ class _MockGitHubMergeApi:
         files: list[str] | None = None,
         files_pages: list[list[str]] | None = None,
         reviews: list[dict[str, Any]] | None = None,
+        commits: list[str] | None = None,
+        base_commits: list[str] | None = None,
         check_runs: list[dict[str, Any]] | None = None,
         commit_statuses: list[dict[str, Any]] | None = None,
         approve_status: int = 200,
@@ -89,11 +91,15 @@ class _MockGitHubMergeApi:
             "base": {"sha": "base0000", "repo": {"full_name": "octo-org/demo-app"}},
             "user": {"login": "octo-dev"},
             "labels": [],
+            "title": "feat: add widget",
+            "body": "Adds the widget.",
         }
         if pr_overrides:
             self.pr.update(pr_overrides)
         self.files_pages = files_pages or [files or ["src/app.ts"]]
         self.reviews = reviews or []
+        self.commits = commits or ["abc12345"]
+        self.base_commits = base_commits or []
         self.check_runs = (
             check_runs
             if check_runs is not None
@@ -127,6 +133,15 @@ class _MockGitHubMergeApi:
             )
         if method == "GET" and path == "/repos/octo-org/demo-app/pulls/7/reviews":
             return httpx.Response(200, json=self.reviews)
+        if method == "GET" and path.startswith("/repos/octo-org/demo-app/compare/"):
+            base, _, head = path.rsplit("/", 1)[1].partition("...")
+            if "missing0" in (base, head):
+                return httpx.Response(404, json={"message": "Not Found"})
+            if base == self.pr["base"]["sha"]:  # is head already in the base branch?
+                status = "behind" if head in self.base_commits else "ahead"
+            else:  # is base still in the PR head's history?
+                status = "ahead" if base in self.commits + self.base_commits else "diverged"
+            return httpx.Response(200, json={"status": status})
         if method == "GET" and path.endswith("/check-runs"):
             return httpx.Response(200, json={"check_runs": self.check_runs})
         if method == "GET" and path.endswith("/status"):
@@ -248,7 +263,12 @@ async def test_auto_merge_happy_path_approves_and_sha_locked_squashes() -> None:
         api.approved_payloads[0]["body"]
         == "Auto-approved by [Mira](https://miracode.ai/) (6.2 Sol (high), confidence 5/5, 0 issues found)."
     )
-    assert api.merge_payloads[0] == {"sha": "abc12345", "merge_method": "squash"}
+    assert api.merge_payloads[0] == {
+        "sha": "abc12345",
+        "merge_method": "squash",
+        "commit_title": "feat: add widget (#7)",
+        "commit_message": "Adds the widget.",
+    }
 
 
 @pytest.mark.asyncio
@@ -528,3 +548,59 @@ async def test_superseded_evaluation_sends_no_approval_or_merge(
     assert "superseded" in outcome.reason
     assert len(api.approved_payloads) == len(current_checks) - 1
     assert api.merge_payloads == []
+
+
+def _bot_review(sha: str, login: str = "mira-bot[bot]") -> dict[str, Any]:
+    return {"user": {"login": login}, "state": "COMMENTED", "commit_id": sha}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reviews", "commits", "base_commits", "expected_method"),
+    [
+        # Fix commits pushed on top of the first reviewed commit: squash them away.
+        (
+            [_bot_review("old11111"), _bot_review("abc12345")],
+            ["old11111", "abc12345"],
+            [],
+            "squash",
+        ),
+        # Reviewed once at the head: keep the author's commits.
+        ([_bot_review("abc12345")], ["first000", "abc12345"], [], "merge"),
+        # Force-pushed tidy history: the first reviewed commit is gone, keep commits.
+        ([_bot_review("gone9999"), _bot_review("abc12345")], ["abc12345"], [], "merge"),
+        # Only a human reviewed the older commit.
+        ([_bot_review("old11111", login="octo-dev")], ["old11111", "abc12345"], [], "merge"),
+        # Reviewed commit no longer exists on GitHub: lookup error falls back to merge.
+        ([_bot_review("missing0"), _bot_review("abc12345")], ["abc12345"], [], "merge"),
+        # Stacked PR: the reviewed commit landed in base through another PR, keep commits.
+        (
+            [_bot_review("shared11"), _bot_review("abc12345")],
+            ["abc12345"],
+            ["shared11"],
+            "merge",
+        ),
+    ],
+)
+async def test_auto_method_squashes_only_after_fix_rounds(
+    reviews: list[dict[str, Any]],
+    commits: list[str],
+    base_commits: list[str],
+    expected_method: str,
+) -> None:
+    api = _MockGitHubMergeApi(reviews=reviews, commits=commits, base_commits=base_commits)
+    outcome = await maybe_auto_merge(
+        cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"], method="auto"),
+        provider=_DummyProvider(),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://github.com/octo-org/demo-app/pull/7",
+        head_sha="abc12345",
+        result=_clean_result(score=5),
+        bot_name="mira-bot",
+        transport=httpx.MockTransport(api.handler),
+    )
+    assert outcome.merged is True
+    assert api.merge_payloads[0]["merge_method"] == expected_method
+    assert ("commit_title" in api.merge_payloads[0]) is (expected_method == "squash")
