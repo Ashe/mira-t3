@@ -299,6 +299,32 @@ class TestHandlerReactionLifecycle:
         assert provider.events == []
 
     @pytest.mark.asyncio
+    async def test_skip_branches_skips_automatic_review(self) -> None:
+        from mira.platforms.webhook_skips import SkipReason
+
+        provider = _RecordingProvider()
+        cfg = MiraConfig(review=ReviewConfig(skip_branches=["chore/upstream-sync-*"]))
+        skips: list[SkipReason] = []
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=cfg),
+            patch("mira.platforms.handlers.review_tracker") as mock_tracker,
+        ):
+            await run_pr_review(
+                provider=provider,
+                owner="acme",
+                repo="app",
+                number=1,
+                pr_url="https://github.com/acme/app/pull/1",
+                is_private=False,
+                bot_name="mira-bot",
+                head_branch="chore/upstream-sync-305d4e7",
+                on_skip=skips.append,
+            )
+        assert skips == [SkipReason.SKIP_BRANCH]
+        mock_tracker.try_start.assert_not_called()
+        assert provider.events == []
+
+    @pytest.mark.asyncio
     async def test_command_review_updates_reactions_and_adds_rocket(self) -> None:
         provider = _RecordingProvider()
         cfg = MiraConfig(

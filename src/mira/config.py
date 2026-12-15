@@ -31,6 +31,9 @@ IndexingTemperature = (
 # 0.1.1 standardization on the .yaml extension.
 _DEFAULT_CONFIG_FILENAMES = (".mira.yaml", ".mira.yml")
 
+# Keep in sync with CUSTOM_INSTRUCTIONS_MAX_LENGTH in ui/mira/src/pages/settings.tsx.
+MAX_CUSTOM_INSTRUCTIONS_CHARS = 4000
+
 
 class LLMConfig(BaseModel):
     model: str = "anthropic/claude-sonnet-4-6"
@@ -85,6 +88,7 @@ class LLMConfig(BaseModel):
     # Send Anthropic prompt-cache breakpoints when the endpoint's provider
     # profile supports them (OpenRouter) and the model is anthropic/*.
     prompt_caching: bool = True
+    include_author_metadata: bool = True
     # Codex CLI provider settings. Auth is handled by Codex itself through
     # CODEX_HOME/auth.json from `codex login`; Mira does not need an OpenAI API key.
     codex_command: str = "codex"
@@ -307,6 +311,7 @@ class ReviewConfig(BaseModel):
     # from the walkthrough's per-file analysis).
     pr_summary: Literal["disable", "append", "replace"] = "disable"
     code_context: bool = True
+    python_call_verification: bool = False
     context_token_budget: int = 8_000
     max_concurrent_chunks: int = Field(default=5, ge=1, le=20)
     # Review each chunk N times and keep only majority-vote findings.
@@ -427,6 +432,19 @@ class ReviewConfig(BaseModel):
     profile: str | None = None
     profiles: dict[str, ReviewProfileConfig] = Field(default_factory=dict)
 
+    # Head-branch globs that never get automatic reviews (e.g. upstream-sync PRs
+    # full of already-reviewed upstream code). `@bot review` still works on them.
+    skip_branches: list[str] = Field(default_factory=list)
+    # Free-form operator instructions (e.g. output language) added to every user-facing prompt.
+    custom_instructions: str = Field(default="", max_length=MAX_CUSTOM_INSTRUCTIONS_CHARS)
+
+    @field_validator("custom_instructions", mode="before")
+    @classmethod
+    def _strip_custom_instructions(cls, value: Any) -> Any:
+        if value is None:
+            return ""
+        return value.strip() if isinstance(value, str) else value
+
 
 class IndexConfig(BaseModel):
     # Concurrent LLM summarization batches per repo during indexing. The
@@ -527,6 +545,7 @@ _global_defaults: dict[str, Any] = {}
 _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
     {
         "provider",
+        "include_author_metadata",
         "codex_command",
         "codex_home",
         "codex_sandbox",
@@ -556,6 +575,8 @@ def _strip_deployment_only_settings(overlay: dict[str, Any]) -> dict[str, Any]:
         cleaned_review = dict(review)
         cleaned_review.pop("profile", None)
         cleaned_review.pop("profiles", None)
+        # Free-form text injected into system prompts must come from a trusted source.
+        cleaned_review.pop("custom_instructions", None)
         cleaned["review"] = cleaned_review
     # Command authorization and auto-merge policy are deployment-controlled:
     # a repository must not be able to widen its own allowlist or enable auto-merge.
