@@ -38,6 +38,8 @@ class AutoMergeOutcome:
     approved: bool = False
     merged: bool = False
     reason: str = ""
+    # True when the only blocker is CI that has not finished yet (worth re-checking later).
+    ci_pending: bool = False
 
 
 def _path_matches_pattern(path: str, pattern: str) -> bool:
@@ -157,8 +159,11 @@ async def _check_ci_status(
     owner: str,
     repo: str,
     head_sha: str,
-) -> tuple[bool, str]:
-    """Verify no external GitHub Check Runs or Commit Statuses are failing or pending."""
+) -> tuple[bool, str, bool]:
+    """Verify no external GitHub Check Runs or Commit Statuses are failing or pending.
+
+    Returns ``(ok, reason, pending)``; ``pending`` means CI is still running, not failing.
+    """
     check_runs, err = await _fetch_paginated(
         client,
         f"/repos/{owner}/{repo}/commits/{head_sha}/check-runs",
@@ -166,7 +171,7 @@ async def _check_ci_status(
         items_key="check_runs",
     )
     if check_runs is None:
-        return False, f"could not query check-runs ({err})"
+        return False, f"could not query check-runs ({err})", False
     for run in check_runs:
         name = str(run.get("name") or "")
         if name == CHECK_RUN_NAME:
@@ -174,9 +179,9 @@ async def _check_ci_status(
         status = str(run.get("status") or "")
         conclusion = str(run.get("conclusion") or "")
         if status != "completed":
-            return False, f"CI check {name!r} still {status or 'pending'}"
+            return False, f"CI check {name!r} still {status or 'pending'}", True
         if conclusion not in _PASSING_CONCLUSIONS:
-            return False, f"CI check {name!r} concluded with {conclusion!r}"
+            return False, f"CI check {name!r} concluded with {conclusion!r}", False
 
     contexts, err = await _fetch_paginated(
         client,
@@ -185,13 +190,14 @@ async def _check_ci_status(
         items_key="statuses",
     )
     if contexts is None:
-        return False, f"could not query commit status ({err})"
+        return False, f"could not query commit status ({err})", False
     for ctx in contexts:
         ctx_state = str(ctx.get("state") or "")
         if ctx_state != "success":
-            return False, f"commit status {ctx.get('context')!r} is {ctx_state!r}"
+            pending = ctx_state == "pending"
+            return False, f"commit status {ctx.get('context')!r} is {ctx_state!r}", pending
 
-    return True, "ci ok"
+    return True, "ci ok", False
 
 
 async def _has_human_changes_requested(
@@ -367,10 +373,10 @@ async def maybe_auto_merge(
                 )
 
         if cfg.require_ci_success:
-            ci_ok, ci_reason = await _check_ci_status(client, owner, repo, expected_sha)
+            ci_ok, ci_reason, ci_pending = await _check_ci_status(client, owner, repo, expected_sha)
             if not ci_ok:
                 logger.info("Auto-merge skipped for %s: %s", pr_url, ci_reason)
-                return AutoMergeOutcome(eligible=False, reason=ci_reason)
+                return AutoMergeOutcome(eligible=False, reason=ci_reason, ci_pending=ci_pending)
 
         score = (
             result.walkthrough.confidence_score.score

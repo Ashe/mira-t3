@@ -140,6 +140,13 @@ async def react_pr_merged(provider: Any, pr_ref: Any, *, enabled: bool) -> None:
     await _safe_add_reaction(provider, pr_ref, "rocket")
 
 
+# Seconds between auto-merge re-checks while CI is still running.
+CI_POLL_SECONDS = 30.0
+# Keeps background CI waits referenced until they finish.
+# shortcut: waits live in memory and are lost on restart; re-check on CI webhooks if that matters.
+_ci_waits: set[asyncio.Task[None]] = set()
+
+
 async def maybe_run_auto_merge(
     *,
     config: Any,
@@ -153,10 +160,15 @@ async def maybe_run_auto_merge(
     bot_name: str,
     platform: str,
 ) -> None:
-    """Evaluate deployment-only safe auto-approve/auto-merge after a completed review."""
+    """Evaluate deployment-only safe auto-approve/auto-merge after a completed review.
+
+    If CI is the only blocker and still running, re-check in the background until it
+    finishes (up to ``auto_merge.ci_wait_minutes``) so a 5/5 review does not miss the merge.
+    """
     if config.auto_merge.enabled is not True or platform != "github":
         return
-    try:
+
+    async def attempt() -> Any:
         from mira.core.auto_merge import maybe_auto_merge
 
         outcome = await maybe_auto_merge(
@@ -175,8 +187,29 @@ async def maybe_run_auto_merge(
         if outcome.merged:
             pr_ref = pr_reaction_ref(owner, repo, number, pr_url, head_sha=head_sha)
             await react_pr_merged(provider, pr_ref, enabled=config.review.pr_reactions is True)
+        return outcome
+
+    async def wait_for_ci() -> None:
+        deadline = asyncio.get_running_loop().time() + config.auto_merge.ci_wait_minutes * 60
+        try:
+            while asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(CI_POLL_SECONDS)
+                if not (await attempt()).ci_pending:
+                    return
+            logger.info("Auto-merge gave up waiting for CI on %s", pr_url)
+        except Exception as exc:
+            logger.warning("Auto-merge CI wait failed for %s: %s", pr_url, exc)
+
+    try:
+        outcome = await attempt()
     except Exception as exc:
         logger.warning("Auto-merge evaluation failed for %s: %s", pr_url, exc)
+        return
+    if outcome.ci_pending and config.auto_merge.ci_wait_minutes > 0:
+        logger.info("Auto-merge waiting for CI on %s", pr_url)
+        task = asyncio.create_task(wait_for_ci())
+        _ci_waits.add(task)
+        task.add_done_callback(_ci_waits.discard)
 
 
 class ReviewReactions:

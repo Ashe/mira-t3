@@ -29,6 +29,8 @@ class AutoMergeConfig(BaseModel):
     allow_forks: bool = False
     require_ci_success: bool = True
     repos: list[str] = Field(default_factory=list)
+    # When CI is still running after the review, keep re-checking for this long.
+    ci_wait_minutes: int = Field(default=30, ge=0, le=240)
     allowed_authors: list[str] = Field(default_factory=list)
     block_labels: list[str] = Field(
         default_factory=lambda: ["do-not-merge", "manual-review", "wip", "mira-paused"]

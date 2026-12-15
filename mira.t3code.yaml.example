@@ -170,6 +170,7 @@ index:
 #   require_walkthrough: true
 #   allow_suggestions: false
 #   require_ci_success: true
+#   ci_wait_minutes: 30         # keep re-checking while CI is still running after a 5/5 review
 #   allow_forks: false
 #   exclude_paths:
 #     - ".github/workflows/**"

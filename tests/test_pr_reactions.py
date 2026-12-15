@@ -523,3 +523,68 @@ class TestProviderReactionWire:
         assert calls[1][0] == "DELETE"
         assert calls[1][1].endswith("/repos/acme/app/issues/5/reactions")
         assert '"heart"' in calls[1][2]
+
+
+@pytest.mark.asyncio
+async def test_auto_merge_waits_for_running_ci_then_merges(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mira.fork import reactions
+
+    monkeypatch.setattr(reactions, "CI_POLL_SECONDS", 0)
+    outcomes = [
+        AutoMergeOutcome(
+            eligible=False, reason="CI check 'python' still in_progress", ci_pending=True
+        ),
+        AutoMergeOutcome(
+            eligible=False, reason="CI check 'python' still in_progress", ci_pending=True
+        ),
+        AutoMergeOutcome(eligible=True, approved=True, merged=True),
+    ]
+    mock_merge = AsyncMock(side_effect=outcomes)
+    provider = _RecordingProvider()
+    cfg = MiraConfig(auto_merge=AutoMergeConfig(enabled=True, ci_wait_minutes=5))
+    with patch("mira.core.auto_merge.maybe_auto_merge", mock_merge):
+        await reactions.maybe_run_auto_merge(
+            config=cfg,
+            provider=provider,
+            owner="acme",
+            repo="app",
+            number=1,
+            pr_url="https://github.com/acme/app/pull/1",
+            head_sha="abc12345",
+            result=_result(5),
+            bot_name="mira-bot",
+            platform="github",
+        )
+        # The first check returns immediately; the wait continues in the background.
+        assert mock_merge.await_count == 1
+        await asyncio.gather(*list(reactions._ci_waits))
+    assert mock_merge.await_count == 3
+    assert ("add", "rocket") in provider.events
+
+
+@pytest.mark.asyncio
+async def test_auto_merge_does_not_wait_on_failed_ci() -> None:
+    from mira.fork import reactions
+
+    mock_merge = AsyncMock(
+        return_value=AutoMergeOutcome(
+            eligible=False, reason="CI check 'python' concluded with 'failure'"
+        )
+    )
+    cfg = MiraConfig(auto_merge=AutoMergeConfig(enabled=True))
+    waits_before = set(reactions._ci_waits)
+    with patch("mira.core.auto_merge.maybe_auto_merge", mock_merge):
+        await reactions.maybe_run_auto_merge(
+            config=cfg,
+            provider=_RecordingProvider(),
+            owner="acme",
+            repo="app",
+            number=1,
+            pr_url="https://github.com/acme/app/pull/1",
+            head_sha="abc12345",
+            result=_result(5),
+            bot_name="mira-bot",
+            platform="github",
+        )
+    assert mock_merge.await_count == 1
+    assert reactions._ci_waits <= waits_before

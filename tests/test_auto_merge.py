@@ -328,6 +328,8 @@ async def test_auto_merge_blocks_unsafe_live_pr_states(
     assert outcome.merged is False
     assert expected_fragment in outcome.reason
     assert api.merge_payloads == []
+    # Only a CI run that has not finished is worth re-checking later.
+    assert outcome.ci_pending is ("in_progress" in str(overrides))
 
 
 @pytest.mark.asyncio
