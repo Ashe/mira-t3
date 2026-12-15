@@ -216,3 +216,15 @@ def test_cli_flags_win_over_review_profile_defaults() -> None:
     assert out.review.profile == "deep"
     plain = apply_profile_with_cli_overrides(cfg, {"review.profile": "deep"})
     assert plain.review.walkthrough is True
+
+
+def test_llm_base_url_rejects_plain_http_to_public_ip_literals() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from mira.config import LLMConfig
+
+    for url in ("http://[2606:4700:4700::1111]/v1", "http://134744072/v1", "http://0x08080808/v1"):
+        with pytest.raises(ValidationError):
+            LLMConfig(base_url=url)
+    assert LLMConfig(base_url="http://127.0.0.1:8080/v1").base_url

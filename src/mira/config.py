@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 import os
 from pathlib import Path
@@ -18,6 +17,7 @@ from mira.llm.t3code.models import (
     T3CodeConfig,
     T3CodeFallbackConfig,
     T3CodeTargetRoute,
+    _is_local_host,  # hardened: rejects public IPv6 and numeric IPv4 forms
     fold_t3code_aliases,
 )
 from mira.llm.t3code.profiles import ReviewProfileConfig
@@ -35,18 +35,6 @@ _DEFAULT_CONFIG_FILENAMES = (".mira.yaml", ".mira.yml")
 
 # Keep in sync with CUSTOM_INSTRUCTIONS_MAX_LENGTH in ui/mira/src/pages/settings.tsx.
 MAX_CUSTOM_INSTRUCTIONS_CHARS = 4000
-
-
-def _is_local_host(host: str) -> bool:
-    """Loopback, private/link-local IP literals, and dotless hostnames
-    (docker-compose services) — where a plain-http endpoint is legitimate."""
-    if host == "localhost" or "." not in host:
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
 class LLMConfig(BaseModel):
