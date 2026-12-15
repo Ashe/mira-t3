@@ -670,6 +670,7 @@ async def run_pr_command(
             )
             review_tracker.fail(repo_full, number, str(exc))
             raise
+        logger.info("Review complete for %s (review-rest)", pr_url)
     elif is_review:
         engine = ReviewEngine(
             config=config,
@@ -703,6 +704,7 @@ async def run_pr_command(
             )
             review_tracker.fail(repo_full, number, str(exc))
             raise
+        logger.info("Review complete for %s (command)", pr_url)
         # The SHA review_pr fetched before reviewing. Never re-fetch here: a push
         # during the review would pin auto-merge to unreviewed code. Empty fails closed.
         cmd_head_sha = getattr(getattr(engine, "_pr_info", None), "head_sha", "") or ""

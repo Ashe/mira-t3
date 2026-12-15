@@ -538,10 +538,9 @@ class T3CodeProvider:
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self.execution_records: list[T3ThreadExecutionRecord] = []
-        # Model that actually answered last (after cross-model pick and fallback),
-        # so attribution labels show what ran, not what was configured.
-        self.last_completed_model: str | None = None
-        self.last_completed_effort: str | None = None
+        # Models that actually answered, in order (after cross-model pick and
+        # fallback), so attribution labels show what ran, not what was configured.
+        self.completed_models: list[tuple[str, str | None]] = []
 
     @property
     def t3_config(self) -> T3CodeConfig:
@@ -1176,7 +1175,6 @@ class T3CodeProvider:
                     )
                     if len(self.execution_records) > 50:
                         del self.execution_records[:-50]
-                    self.last_completed_model = executed_model or model_id
                     effort_opt = next(
                         (
                             o.get("value")
@@ -1185,9 +1183,12 @@ class T3CodeProvider:
                         ),
                         None,
                     )
-                    self.last_completed_effort = (
-                        effort_opt if isinstance(effort_opt, str) else reasoning_effort
+                    ran = (
+                        executed_model or model_id,
+                        effort_opt if isinstance(effort_opt, str) else reasoning_effort,
                     )
+                    if ran not in self.completed_models:
+                        self.completed_models.append(ran)
                     return full_text.strip()
 
             except asyncio.CancelledError:

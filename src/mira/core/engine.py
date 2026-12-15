@@ -639,12 +639,14 @@ class ReviewEngine:
         from mira.llm.t3code.cross_model import format_short_model_label
 
         def _extract(llm_obj: object) -> str:
-            ran = getattr(llm_obj, "last_completed_model", None)
-            if isinstance(ran, str) and ran.strip():
-                ran_effort = getattr(llm_obj, "last_completed_effort", None)
-                return format_short_model_label(
-                    ran, ran_effort if isinstance(ran_effort, str) and ran_effort.strip() else None
-                )
+            ran = getattr(llm_obj, "completed_models", None)
+            if isinstance(ran, list) and ran:
+                # A chunked review can fall back on some chunks only: name every model.
+                labels = [
+                    format_short_model_label(m, e if isinstance(e, str) and e.strip() else None)
+                    for m, e in ran
+                ]
+                return " + ".join(dict.fromkeys(label for label in labels if label))
             cfg = getattr(llm_obj, "config", None)
             if cfg is None:
                 return ""

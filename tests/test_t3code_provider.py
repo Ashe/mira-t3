@@ -655,6 +655,13 @@ class TestT3CodeMcpProvider:
         primary, footer = ReviewEngine._reviewer_attribution(fake)  # type: ignore[arg-type]
         assert "Sol" in primary and "Sonnet" not in footer
 
+        # A later chunk that ran on another model shows up too, without duplicates.
+        provider.completed_models.append(("claude-opus-5-5", "medium"))
+        provider.completed_models.append(("claude-opus-5-5", "high"))
+        primary, _ = ReviewEngine._reviewer_attribution(fake)  # type: ignore[arg-type]
+        assert primary.count("Sol") == 1 and "Opus 5.5 (medium)" in primary
+        assert " + " in primary
+
     async def test_needs_input_aborts_immediately_and_interrupts(self) -> None:
         async def _needs_input(srv: MockT3McpServer, name: str, args: dict[str, Any]):
             if name == "t3_thread_wait":
