@@ -35,6 +35,8 @@ def active_backend(config: LLMConfig) -> str:
         return "bedrock"
     if config.provider in {"codex-cli", "codex_cli", "codex"}:
         return "codex-cli"
+    if config.provider in {"t3code", "t3-code", "t3_code"}:
+        return "t3code"
     profile = profiles.resolve(config.base_url)
     return "openrouter" if profile.get("name") == "openrouter" else "openai-compatible"
 
@@ -90,6 +92,26 @@ def _fetch_bedrock_sync(config: LLMConfig) -> list[dict]:
     return out
 
 
+async def _fetch_t3code(config: LLMConfig) -> list[dict]:
+    import asyncio
+
+    from mira.llm.t3code.models import format_t3code_model_spec
+    from mira.llm.t3code.provider import T3CodeProvider
+
+    provider = T3CodeProvider(config)
+    snapshot = await asyncio.wait_for(provider.discover_capabilities(), timeout=15.0)
+    out: list[dict] = []
+    for prov in snapshot.available_providers():
+        for model in prov.models:
+            out.append(
+                {
+                    "value": format_t3code_model_spec(prov.provider_instance_id, model.id),
+                    "label": f"{prov.display_name} · {model.display_label}",
+                }
+            )
+    return out
+
+
 async def fetch_catalog(config: LLMConfig) -> list[dict] | None:
     """Live ``[{value, label}]`` list for the active backend, or None if
     unavailable (no network, no boto3, no credentials, ...).
@@ -103,6 +125,8 @@ async def fetch_catalog(config: LLMConfig) -> list[dict] | None:
         cache_key = f"bedrock:{config.region}:{config.aws_profile or ''}"
     elif backend == "codex-cli":
         return None
+    elif backend == "t3code":
+        cache_key = f"t3code:{config.t3code.endpoint}:{config.t3code.environment_id or ''}"
     else:
         cache_key = config.base_url
 
@@ -121,6 +145,8 @@ async def fetch_catalog(config: LLMConfig) -> list[dict] | None:
         try:
             if backend == "bedrock":
                 models = await asyncio.to_thread(_fetch_bedrock_sync, config)
+            elif backend == "t3code":
+                models = await _fetch_t3code(config)
             elif backend == "openrouter":
                 models = await _fetch_openai_style(config, tools_only=True)
             else:
@@ -140,6 +166,13 @@ def build_options(backend: str, dynamic: list[dict] | None, purpose: str) -> lis
     purposes. On a generic endpoint only its own list is trustworthy — registry
     ids are OpenRouter-style — so the registry is used there only as fallback.
     """
+    if backend == "t3code":
+        if dynamic is None:
+            return []
+        options = [{**d, "recommended": False} for d in dynamic]
+        options.sort(key=lambda m: m["label"].lower())
+        return options
+
     if backend == "openai-compatible" and dynamic is not None:
         options = [{**d, "recommended": False} for d in dynamic]
         options.sort(key=lambda m: m["label"].lower())
