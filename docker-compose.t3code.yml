@@ -1,0 +1,56 @@
+# Self-hosted Mira × T3 Code deployment
+#
+# Prerequisites:
+#   1. Copy `.env.t3code.example` -> `.env` and fill in your GitHub App / webhook settings.
+#   2. Copy `mira.t3code.yaml.example` -> `mira.t3code.yaml` and pick your preferred T3 models.
+#   3. Authorize Mira with T3 Code once to obtain a least-privilege `mcp-client` OAuth token:
+#        uv run mira t3-auth --endpoint http://127.0.0.1:3773/mcp --token-file ./secrets/t3code.token
+#      Then either set MIRA_T3CODE_TOKEN in `.env`, OR uncomment the token volume
+#      mount below and set `llm.t3code.token_file: /run/secrets/t3code.token` in `mira.t3code.yaml`.
+#   4. Start Mira:
+#        docker compose -f docker-compose.t3code.yml up -d --build
+#
+# Security:
+#   - Never mount ~/.claude, ~/.codex, ~/.config, or T3CODE_HOME into this container.
+#   - Mira talks to T3 Code ONLY over MCP (`/mcp`) using its dedicated, revocable
+#     `mcp-client` OAuth token mounted read-only (or passed via MIRA_T3CODE_TOKEN).
+#   - T3 Code stays bound to localhost / private interface and is NOT exposed to the internet.
+
+services:
+  mira:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mira-t3code
+    restart: unless-stopped
+    ports:
+      - "${MIRA_BIND_HOST:-127.0.0.1}:${MIRA_PORT:-8000}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - .env
+    environment:
+      MIRA_CONFIG: /config/mira.t3code.yaml
+      MIRA_INDEX_DIR: /data/index
+      MIRA_T3CODE_ENDPOINT: ${MIRA_T3CODE_ENDPOINT:-http://host.docker.internal:3773/mcp}
+      PORT: "8000"
+    volumes:
+      - mira_data:/data
+      - ./mira.t3code.yaml:/config/mira.t3code.yaml:ro
+      # Optional: mount a `0600` OAuth token file instead of setting MIRA_T3CODE_TOKEN
+      # - ./secrets/t3code.token:/run/secrets/t3code.token:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  mira_data:

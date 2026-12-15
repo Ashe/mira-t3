@@ -1,0 +1,181 @@
+# Deployment-wide Mira × T3 Code configuration
+# Copy to `mira.t3code.yaml` and pass via `MIRA_CONFIG=/path/to/mira.t3code.yaml`
+# or `mira serve --config mira.t3code.yaml`.
+#
+# All `llm.provider`, `llm.t3code`, `llm.routing`, `llm.fallback`, and
+# `auto_merge` settings are deployment-only and are automatically stripped from
+# untrusted repository `.mira.yaml` files.
+
+llm:
+  provider: t3code
+  # Default target (`<providerInstanceId>::<model>`). Preserves OpenCode slashes.
+  # Run `mira t3-status` to list every provider and model discovered from T3 Code.
+  model: claudeAgent::claude-sonnet-5-5
+
+  # Keep chunks comfortably under T3 Code's 120,000-character message schema cap.
+  max_context_tokens: 24000
+  review_reasoning_effort: medium
+  max_retries: 2
+
+  t3code:
+    # Defaults to http://127.0.0.1:3773/mcp; MIRA_T3CODE_ENDPOINT always overrides this.
+    # endpoint: http://127.0.0.1:3773/mcp
+    token_env: MIRA_T3CODE_TOKEN
+    # Or mount a 0600 token file (preferred for Docker):
+    # token_file: /run/secrets/t3code.token
+    discover_models: true
+    discovery_ttl_seconds: 60
+    timeout_seconds: 900
+    wait_slice_seconds: 15
+    max_concurrent_threads: 3
+    # Security defaults: isolated workspace + read-only planning mode.
+    # `auto` uses Scratch when enabled, or falls back only to an explicit
+    # non-repository sandbox project (never a personal repo).
+    workspace_mode: auto
+    # project_id: "<optional-empty-sandbox-project-id>"
+    runtime_mode: auto
+    interaction_mode: plan
+    settle_threads: true
+    # Thread cleanup policy: settle | archive | delete_cruft | delete_all
+    # delete_* calls T3 Code's official WS thread.delete RPC using cleanup_token_file.
+    # thread_cleanup: delete_all
+    # cleanup_token_file: /run/secrets/t3code-cleanup.token
+    title_prefix: "Mira Review"
+    # Optional cross-model & usage-aware reviewer selection (queries local T3 threads
+    # privately and built-in Linux CLI/OAuth usage probes for Codex, Claude, Antigravity,
+    # and Grok; never posts author models on GitHub).
+    # cross_model:
+    #   enabled: true
+    #   stages: [review, security]
+    #   usage_probes: true
+    #   usage_cache_ttl_seconds: 300
+    #   max_usage_percent: 85
+    #   default_target:
+    #     provider: antigravity
+    #     model: gemini-4-neon
+    #     reasoning_effort: medium
+    #     usage_bucket: agy.gemini
+    #   candidates:
+    #     - provider: antigravity
+    #       model: gemini-4-neon
+    #       reasoning_effort: medium
+    #       usage_bucket: agy.gemini
+    #     - provider: antigravity
+    #       model: claude-opus-5-5
+    #       reasoning_effort: medium
+    #       usage_bucket: agy.claude
+    #     - provider: codex
+    #       model: gpt-6.2-sol
+    #       reasoning_effort: high
+    #       usage_bucket: codex
+    #     - provider: cursor
+    #       model: grok-4.7
+    #       usage_bucket: grok
+    #     - provider: claudeAgent
+    #       model: claude-opus-5-5
+    #       reasoning_effort: medium
+    #       usage_bucket: claude
+
+  # Multi-model per-stage routing across any discovered T3 Code providers.
+  # Uncomment and customize to match the providers configured in your T3 Code.
+  # routing:
+  #   indexing:
+  #     provider: antigravity
+  #     model: gemini-4-hydrogen
+  #     reasoning_effort: low
+  #   review:
+  #     provider: claudeAgent
+  #     model: claude-sonnet-5-5
+  #     reasoning_effort: medium
+  #   security:
+  #     provider: codex
+  #     model: gpt-6.2-sol
+  #     reasoning_effort: high
+  #   verification:
+  #     provider: codex
+  #     model: gpt-6.2-astra
+  #     reasoning_effort: medium
+  #   summary:
+  #     provider: antigravity
+  #     model: gemini-4-hydrogen
+  #   chat:
+  #     provider: claudeAgent
+  #     model: claude-sonnet-5-5
+
+  # Fallback is on by default so a review finishes instead of stalling on an
+  # exhausted provider. Targets run in order; only listed targets are used, so
+  # end the list with free models as a last resort.
+  fallback:
+    enabled: true
+    on_usage_limit: true
+    on_error: true
+    targets:
+      - codex::gpt-6.2-sol
+      - claudeAgent::claude-sonnet-5-5
+      - antigravity::gemini-4-neon
+      - opencode::opencode/deepseek-v4.1-flash-free
+      - freebuff::deepseek/deepseek-v4-flash
+
+review:
+  # Built-in profiles: fast | balanced | deep | security (or custom below)
+  profile: balanced
+  # Skip automatic reviews on draft PRs/MRs (ready_for_review and @bot review still run):
+  # review_drafts: false
+  walkthrough: true
+  # Customize the PR walkthrough heading (Markdown links supported):
+  # walkthrough_title: "[Mira](https://miracode.ai/) PR Walkthrough"
+  # Show short reviewer model + effort in the walkthrough footer (e.g. "Reviewed by 6.2 Sol (high)"):
+  # show_reviewer_model: true
+  # Customize the collapsible fix-steps label on inline review comments:
+  # fix_prompt_label: "Suggested fix steps"
+  walkthrough_sequence_diagram: true
+  self_critique: true
+  security_pass: true
+  osv_scan: true
+  secrets_scan: true
+  max_concurrent_chunks: 3
+  # Custom profiles example:
+  # profiles:
+  #   strict-release:
+  #     description: "High-bar release gate with second-look recall."
+  #     self_critique: true
+  #     security_pass: true
+  #     second_look: true
+  #     confidence_threshold: 0.75
+  #     review_reasoning_effort: high
+
+filter:
+  confidence_threshold: 0.7
+  max_comments: 8
+  min_severity: suggestion
+
+index:
+  # Keep indexing concurrency gentle for subscription-backed providers
+  llm_concurrency: 3
+
+# Deployment-only safe auto-approve & auto-merge (disabled by default).
+# Requires explicit opt-in and a 5/5 clean, complete review with green CI.
+# auto_merge:
+#   enabled: false
+#   repos:
+#     - owner/repo
+#   allowed_authors: []  # optional GitHub login allowlist (empty = any non-fork author)
+#   method: merge  # merge | squash | rebase
+#   approve: true
+#   approve_message: "Auto-approved by [Mira](https://miracode.ai/) ({model}, confidence {score}/5, 0 issues found)."
+#   merge: true
+#   min_confidence: 5
+#   require_walkthrough: true
+#   allow_suggestions: false
+#   require_ci_success: true
+#   allow_forks: false
+#   exclude_paths:
+#     - ".github/workflows/**"
+#     - ".mira.yaml"
+#     - ".mira.yml"
+#     - "**/migrations/**"
+#   block_labels:
+#     - do-not-merge
+#     - manual-review
+#     - wip
+#     - mira-paused
