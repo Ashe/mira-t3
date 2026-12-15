@@ -569,6 +569,41 @@ async def test_pr_synchronize_reviewed_by_default(
 
 @patch("mira.platforms.github.webhook.load_config")
 @patch("mira.platforms.github.webhook.handle_pull_request", new_callable=AsyncMock)
+async def test_pr_draft_skipped_by_default_and_reviewed_on_ready(
+    mock_handler: AsyncMock, mock_load_config, client: AsyncClient
+) -> None:
+    mock_load_config.return_value = MiraConfig()
+    draft_payload = _make_pr_payload(action="opened")
+    draft_payload["pull_request"]["draft"] = True
+    draft_payload["sender"] = {"login": "alice"}
+    result = await _post(client, "pull_request", draft_payload)
+    assert result["status"] == "ignored"
+    mock_handler.assert_not_awaited()
+
+    ready_payload = _make_pr_payload(action="ready_for_review")
+    ready_payload["pull_request"]["draft"] = False
+    ready_payload["sender"] = {"login": "alice"}
+    result = await _post(client, "pull_request", ready_payload)
+    assert result["status"] == "processing"
+    mock_handler.assert_awaited_once()
+
+
+@patch("mira.platforms.github.webhook.load_config")
+@patch("mira.platforms.github.webhook.handle_pull_request", new_callable=AsyncMock)
+async def test_pr_draft_reviewed_when_review_drafts_enabled(
+    mock_handler: AsyncMock, mock_load_config, client: AsyncClient
+) -> None:
+    mock_load_config.return_value = MiraConfig(review=ReviewConfig(review_drafts=True))
+    draft_payload = _make_pr_payload(action="opened")
+    draft_payload["pull_request"]["draft"] = True
+    draft_payload["sender"] = {"login": "alice"}
+    result = await _post(client, "pull_request", draft_payload)
+    assert result["status"] == "processing"
+    mock_handler.assert_awaited_once()
+
+
+@patch("mira.platforms.github.webhook.load_config")
+@patch("mira.platforms.github.webhook.handle_pull_request", new_callable=AsyncMock)
 async def test_pr_opened_allowed_author_not_filtered(
     mock_handler: AsyncMock, mock_load_config, client: AsyncClient
 ) -> None:

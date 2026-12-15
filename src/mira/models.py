@@ -232,6 +232,8 @@ class WalkthroughResult:
         security_failures: list[ChunkFailure] | None = None,
         incremental_since: str = "",
         pr_file_count: int = 0,
+        title: str = "Mira PR Walkthrough",
+        reviewer_label: str = "",
     ) -> str:
         """Render as a markdown PR comment.
 
@@ -246,7 +248,8 @@ class WalkthroughResult:
         the whole PR. A bare "5 files reviewed" on a 25-file PR read as if 20
         files had been skipped.
         """
-        parts = [WALKTHROUGH_MARKER, "## Mira PR Walkthrough", ""]
+        heading = " ".join(title.split()) or "Mira PR Walkthrough"
+        parts = [WALKTHROUGH_MARKER, f"## {heading}", ""]
         parts.append(self.summary)
 
         failure_paths: list[str] = []
@@ -411,6 +414,8 @@ class WalkthroughResult:
                 stats_parts.append(
                     f"{existing_issues} unresolved thread{'s' if existing_issues != 1 else ''}"
                 )
+            if reviewer_label:
+                stats_parts.append(reviewer_label)
             if stats_parts:
                 separator = " \u00b7 "
                 parts.append("")
@@ -498,6 +503,8 @@ class ReviewResult:
     reviewed_paths: list[str] = field(default_factory=list)
     skipped_paths: list[str] = field(default_factory=list)
     total_paths: list[str] = field(default_factory=list)
+    # Optional T3 Code thread execution diagnostics / session links.
+    t3_sessions: list[dict] = field(default_factory=list)
     # Chunks that produced no usable structured review. Kept separate from
     # size-skipped paths so the walkthrough can say "incomplete" rather than
     # "large PR"; both are retryable through review-rest.
@@ -519,6 +526,8 @@ class ReviewResult:
     # in this push" instead of a bare count that reads as the whole PR.
     incremental_since: str = ""
     pr_file_count: int = 0
+    # Short human-friendly reviewer model + effort label (e.g. "6.2 Sol (high)").
+    reviewer_label: str = ""
 
 
 @dataclass

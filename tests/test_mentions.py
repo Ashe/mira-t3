@@ -11,30 +11,38 @@ from mira.platforms.mentions import (
 )
 
 
-def test_mention_names_dedupes():
-    assert mention_names("mira", None) == ["mira"]
-    assert mention_names("mira", "mira") == ["mira"]
-    assert mention_names("mira", "project_1_bot_x") == ["mira", "project_1_bot_x"]
+def test_mention_names_dedupes_and_includes_aliases():
+    assert mention_names("mira", None) == ["mira", "miracodeai"]
+    assert mention_names("mira", "mira") == ["mira", "miracodeai"]
+    assert mention_names("mira", "project_1_bot_x") == ["mira", "project_1_bot_x", "miracodeai"]
+    assert mention_names("custom-bot", "custom-bot") == ["custom-bot", "miracodeai", "mira"]
 
 
-def test_has_mention_matches_either():
-    names = mention_names("mira", "project_1_bot_x")
-    assert has_mention("hey @mira review", names)
+def test_has_mention_matches_either_and_respects_boundaries():
+    names = mention_names("custom-bot", "project_1_bot_x")
+    assert has_mention("hey @custom-bot review", names)
     assert has_mention("hey @project_1_bot_x review", names)  # autocompleted real user
-    assert not has_mention("no mention here", names)
+    assert has_mention("hey @miracodeai review", names)
+    assert has_mention("hey @mira review", names)
     assert has_mention("@MIRA help", names)  # case-insensitive
+    assert not has_mention("no mention here", names)
+    assert not has_mention("contact user@mirage.com", names)
+    assert not has_mention("cc @miranda", names)
 
 
 def test_strip_mentions_removes_all_forms():
-    names = mention_names("mira", "project_1_bot_x")
-    assert strip_mentions("@mira review this", names) == "review this"
+    names = mention_names("custom-bot", "project_1_bot_x")
+    assert strip_mentions("@custom-bot review this", names) == "review this"
     assert strip_mentions("@project_1_bot_x review this", names) == "review this"
+    assert strip_mentions("@miracodeai reject", names) == "reject"
+    assert strip_mentions("@mira reject", names) == "reject"
 
 
 def test_command_after_mention():
-    names = mention_names("mira", "project_1_bot_x")
-    assert command_after_mention("@mira review", names) == "review"
+    names = mention_names("custom-bot", "project_1_bot_x")
+    assert command_after_mention("@custom-bot review", names) == "review"
     assert command_after_mention("@project_1_bot_x Reject", names) == "reject"
+    assert command_after_mention("@miracodeai review", names) == "review"
     assert command_after_mention("@mira", names) == ""  # no command word
     assert command_after_mention("nothing", names) == ""
 

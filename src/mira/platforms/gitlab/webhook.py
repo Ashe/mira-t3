@@ -347,9 +347,26 @@ async def dispatch_gitlab_event(
     if event == "Merge Request Hook":
         attrs = payload.get("object_attributes", {})
         action = attrs.get("action", "")
-        # 'update' fires for many reasons; only review when new commits landed.
-        if action in ("open", "reopen") or (action == "update" and attrs.get("oldrev")):
+        changes = payload.get("changes") or {}
+        draft_change = changes.get("draft") if isinstance(changes, dict) else None
+        draft_cleared = (
+            isinstance(draft_change, dict)
+            and bool(draft_change.get("previous"))
+            and not bool(draft_change.get("current"))
+        )
+        # 'update' fires for many reasons; only review when new commits landed
+        # or when a draft MR is marked ready for review.
+        if action in ("open", "reopen") or (
+            action == "update" and (attrs.get("oldrev") or draft_cleared)
+        ):
             cfg = load_config()
+            is_draft = bool(attrs.get("draft")) or bool(attrs.get("work_in_progress"))
+            if is_draft and not cfg.review.review_drafts:
+                logger.info(
+                    "MR !%s skipped — MR is a draft and review.review_drafts is off",
+                    attrs.get("iid", 0),
+                )
+                return "ignored"
             if author_is_filtered(actor, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
                 logger.debug("MR skipped — author %s filtered by author filter", actor)
                 return "ignored"
@@ -369,7 +386,7 @@ async def dispatch_gitlab_event(
                 return "ignored"
             # Same opt-out as GitHub's `synchronize`: new commits on an already
             # open MR only get reviewed on an explicit `@bot review` comment.
-            if action == "update" and not cfg.review.review_on_synchronize:
+            if action == "update" and not draft_cleared and not cfg.review.review_on_synchronize:
                 logger.info(
                     "MR !%s push skipped — review.review_on_synchronize is off",
                     attrs.get("iid", 0),

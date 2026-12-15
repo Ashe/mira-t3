@@ -112,12 +112,20 @@ async def handle_forgejo_pr(payload: dict[str, Any], auth: PlatformAuth, bot_nam
     from mira.platforms.index_handlers import _get_app_db
 
     action = payload.get("action", "")
-    if action not in ("opened", "synchronized", "reopened"):
+    if action not in ("opened", "synchronized", "reopened", "ready_for_review"):
+        return
+
+    cfg = load_config()
+    if bool(payload.get("pull_request", {}).get("draft")) and not cfg.review.review_drafts:
+        logger.info(
+            "Forgejo PR %s skipped — PR is a draft and review.review_drafts is off",
+            payload.get("repository", {}).get("full_name", "?"),
+        )
         return
 
     # Same opt-out as GitHub's `synchronize`: new commits on an already open PR
     # only get reviewed on an explicit `@bot review` comment.
-    if action == "synchronized" and not load_config().review.review_on_synchronize:
+    if action == "synchronized" and not cfg.review.review_on_synchronize:
         logger.info(
             "Forgejo PR %s push skipped — review.review_on_synchronize is off",
             payload.get("repository", {}).get("full_name", "?"),
@@ -414,9 +422,16 @@ async def dispatch_forgejo_event(
 
     if event == "pull_request":
         action = payload.get("action", "")
-        if action in ("opened", "synchronized", "reopened"):
+        if action in ("opened", "synchronized", "reopened", "ready_for_review"):
             full_name = payload.get("repository", {}).get("full_name", "")
             number = payload.get("pull_request", {}).get("number", 0)
+            if bool(payload.get("pull_request", {}).get("draft")) and not cfg.review.review_drafts:
+                logger.info(
+                    "PR %s#%s skipped — PR is a draft and review.review_drafts is off",
+                    full_name or "?",
+                    number,
+                )
+                return "ignored"
             try:
                 owner, repo_name = _split_repo_path(full_name)
             except ValueError:

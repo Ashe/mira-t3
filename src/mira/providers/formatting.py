@@ -156,7 +156,23 @@ def _close_open_fences(parts: list[str]) -> None:
         parts.append("```")
 
 
-def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") -> str:
+def _default_fix_prompt_label() -> str:
+    from mira.config import _global_defaults
+
+    review_cfg = _global_defaults.get("review")
+    if isinstance(review_cfg, dict):
+        raw = review_cfg.get("fix_prompt_label")
+        if isinstance(raw, str) and raw.strip():
+            return " ".join(raw.split())
+    return "Prompt for AI Agents"
+
+
+def format_comment_body(
+    comment: ReviewComment,
+    bot_name: str = "miracodeai",
+    *,
+    fix_prompt_label: str | None = None,
+) -> str:
     """Format a review comment body with category badge, severity, and suggestion block."""
     label = _CATEGORY_DISPLAY.get(comment.category, ("\U0001f4cc", "Note"))[1]
     badge = _SEVERITY_BADGE.get(comment.severity, "")
@@ -198,12 +214,17 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
                 run = 0
         fence = "`" * max(3, max_run + 1)
 
+        summary_label = (
+            " ".join(fix_prompt_label.split())
+            if fix_prompt_label is not None and fix_prompt_label.strip()
+            else _default_fix_prompt_label()
+        )
         parts.append("")
         parts.append("---")
         parts.append("")
         parts.append(
             "<details>\n"
-            "<summary>Prompt for AI Agents</summary>\n"
+            f"<summary>{html.escape(summary_label)}</summary>\n"
             "\n"
             f"{fence}\n{prompt_text}\n{fence}\n"
             "\n"
