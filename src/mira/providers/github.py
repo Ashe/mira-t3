@@ -1376,3 +1376,81 @@ class GitHubProvider(BaseProvider):
             return await asyncio.to_thread(_fetch)
         except Exception as e:
             raise ProviderError(f"Failed to fetch review inline comments: {e}") from e
+
+    async def add_pr_reaction(self, pr_info: PRInfo, reaction: str) -> None:
+        """Add an emoji reaction to the PR's main post via GitHub Issues Reactions API."""
+        token = await self._resolve_token()
+        headers = {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github+json",
+        }
+        url = (
+            f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}"
+            f"/issues/{pr_info.number}/reactions"
+        )
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.post(url, headers=headers, json={"content": reaction})
+            if resp.status_code not in (200, 201):
+                raise ProviderError(
+                    f"Failed to add PR reaction {reaction!r}: "
+                    f"HTTP {resp.status_code} {resp.text[:200]}"
+                )
+
+    async def remove_pr_reaction(
+        self, pr_info: PRInfo, reaction: str, *, bot_login: str | None = None
+    ) -> None:
+        """Remove the bot's own emoji reaction from the PR's main post."""
+        token = await self._resolve_token()
+        headers = {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github+json",
+        }
+        effective_login = bot_login
+        async with httpx.AsyncClient(timeout=15) as client:
+            if not effective_login:
+                gql = await client.post(
+                    _GRAPHQL_URL,
+                    headers=headers,
+                    json={"query": "query { viewer { login } }"},
+                )
+                if gql.status_code == 200:
+                    effective_login = ((gql.json().get("data") or {}).get("viewer") or {}).get(
+                        "login"
+                    ) or ""
+            if not effective_login:
+                return
+            target = _normalize_login(effective_login)
+
+            base_url = (
+                f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}"
+                f"/issues/{pr_info.number}/reactions"
+            )
+            reaction_ids: list[int] = []
+            for page in range(1, 6):
+                resp = await client.get(
+                    base_url,
+                    headers=headers,
+                    params={"content": reaction, "per_page": 100, "page": page},
+                )
+                if resp.status_code >= 400:
+                    raise ProviderError(
+                        f"Failed to list PR reactions: HTTP {resp.status_code} {resp.text[:200]}"
+                    )
+                items = resp.json()
+                if not isinstance(items, list) or not items:
+                    break
+                for item in items:
+                    user_login = (item.get("user") or {}).get("login") or ""
+                    rid = item.get("id")
+                    if rid and _normalize_login(user_login) == target:
+                        reaction_ids.append(int(rid))
+                if len(items) < 100:
+                    break
+
+            for rid in reaction_ids:
+                del_resp = await client.delete(f"{base_url}/{rid}", headers=headers)
+                if del_resp.status_code not in (200, 204, 404):
+                    raise ProviderError(
+                        f"Failed to remove PR reaction {reaction!r}: "
+                        f"HTTP {del_resp.status_code} {del_resp.text[:200]}"
+                    )

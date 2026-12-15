@@ -1,0 +1,498 @@
+"""Tests for PR/MR main-post emoji reactions during review and merge."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+
+from mira.config import AutoMergeConfig, MiraConfig, ReviewConfig
+from mira.core.auto_merge import AutoMergeOutcome
+from mira.models import (
+    ChunkFailure,
+    PRInfo,
+    ReviewComment,
+    ReviewResult,
+    Severity,
+    WalkthroughConfidenceScore,
+    WalkthroughResult,
+)
+from mira.platforms.handlers import review_outcome_reaction, run_pr_command, run_pr_review
+from mira.providers.forgejo import ForgejoProvider
+from mira.providers.github import GitHubProvider
+from mira.providers.gitlab import GitLabProvider
+
+
+def _comment(severity: Severity) -> ReviewComment:
+    return ReviewComment(
+        path="app.py",
+        line=10,
+        end_line=None,
+        severity=severity,
+        category="bug",
+        title="t",
+        body="b",
+        confidence=0.9,
+    )
+
+
+def _result(
+    score: int | None,
+    *,
+    comments: list[ReviewComment] | None = None,
+    failed_chunks: list[ChunkFailure] | None = None,
+    security_failures: list[ChunkFailure] | None = None,
+) -> ReviewResult:
+    wt = (
+        WalkthroughResult(
+            summary="ok",
+            confidence_score=WalkthroughConfidenceScore(score=score, label="L", reason="R"),
+        )
+        if score is not None
+        else None
+    )
+    return ReviewResult(
+        comments=comments or [],
+        summary="done",
+        walkthrough=wt,
+        failed_chunks=failed_chunks or [],
+        security_failures=security_failures or [],
+    )
+
+
+class TestReviewOutcomeReaction:
+    def test_perfect_five_returns_heart(self) -> None:
+        assert review_outcome_reaction(_result(5)) == "heart"
+
+    def test_four_returns_thumbs_up(self) -> None:
+        assert review_outcome_reaction(_result(4, comments=[_comment(Severity.SUGGESTION)])) == "+1"
+        assert review_outcome_reaction(_result(4, comments=[_comment(Severity.WARNING)])) == "+1"
+
+    def test_three_or_lower_returns_none(self) -> None:
+        assert review_outcome_reaction(_result(3)) is None
+        assert review_outcome_reaction(_result(2)) is None
+        assert review_outcome_reaction(_result(1)) is None
+
+    def test_blocker_or_incomplete_returns_none(self) -> None:
+        assert review_outcome_reaction(_result(5, comments=[_comment(Severity.BLOCKER)])) is None
+        assert (
+            review_outcome_reaction(_result(5, failed_chunks=[ChunkFailure(chunk_index=0)])) is None
+        )
+        assert (
+            review_outcome_reaction(_result(5, security_failures=[ChunkFailure(chunk_index=0)]))
+            is None
+        )
+
+    def test_no_walkthrough_fallback(self) -> None:
+        assert review_outcome_reaction(_result(None)) == "heart"
+        assert (
+            review_outcome_reaction(_result(None, comments=[_comment(Severity.SUGGESTION)])) == "+1"
+        )
+        assert review_outcome_reaction(_result(None, comments=[_comment(Severity.WARNING)])) is None
+
+
+class _RecordingProvider:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str]] = []
+
+    async def add_pr_reaction(self, pr_info: PRInfo, reaction: str) -> None:
+        self.events.append(("add", reaction))
+
+    async def remove_pr_reaction(
+        self, pr_info: PRInfo, reaction: str, *, bot_login: str | None = None
+    ) -> None:
+        self.events.append(("remove", reaction))
+
+    async def get_pr_info(self, pr_url: str) -> PRInfo:
+        return PRInfo(
+            title="PR",
+            description="",
+            base_branch="main",
+            head_branch="feat",
+            url=pr_url,
+            number=1,
+            owner="acme",
+            repo="app",
+            head_sha="abc123",
+        )
+
+
+class TestHandlerReactionLifecycle:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("review_res", "expected_final"),
+        [
+            (_result(5), "heart"),
+            (_result(4, comments=[_comment(Severity.SUGGESTION)]), "+1"),
+            (_result(3, comments=[_comment(Severity.WARNING)]), None),
+        ],
+    )
+    async def test_run_pr_review_reactions(
+        self, review_res: ReviewResult, expected_final: str | None
+    ) -> None:
+        provider = _RecordingProvider()
+        cfg = MiraConfig(review=ReviewConfig(pr_reactions=True))
+
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=cfg),
+            patch("mira.platforms.handlers._build_stage_llms", return_value={"llm": MagicMock()}),
+            patch("mira.platforms.handlers.ReviewEngine") as mock_engine_cls,
+            patch("mira.platforms.handlers.review_tracker") as mock_tracker,
+            patch("mira.dashboard.api._app_db") as mock_db,
+            patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
+        ):
+            mock_tracker.try_start.return_value = True
+            # The slot must free only after the final reactions land.
+            mock_tracker.complete.side_effect = lambda *a, **k: provider.events.append(
+                ("tracker", "complete")
+            )
+            mock_db.get_repo.return_value = None
+            mock_engine_cls.return_value.review_pr = AsyncMock(return_value=review_res)
+
+            await run_pr_review(
+                provider=provider,
+                owner="acme",
+                repo="app",
+                number=1,
+                pr_url="https://github.com/acme/app/pull/1",
+                is_private=False,
+                bot_name="mira-bot",
+            )
+
+        assert ("add", "eyes") in provider.events
+        assert ("remove", "eyes") in provider.events
+        assert provider.events.index(("add", "eyes")) < provider.events.index(("remove", "eyes"))
+        assert provider.events[-1] == ("tracker", "complete")
+        if expected_final is not None:
+            assert ("add", expected_final) in provider.events
+        else:
+            assert ("add", "+1") not in provider.events
+            assert ("add", "heart") not in provider.events
+
+    @pytest.mark.asyncio
+    async def test_auto_merge_adds_rocket_reaction(self) -> None:
+        provider = _RecordingProvider()
+        cfg = MiraConfig(
+            review=ReviewConfig(pr_reactions=True),
+            auto_merge=AutoMergeConfig(enabled=True, repos=["acme/app"]),
+        )
+
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=cfg),
+            patch("mira.platforms.handlers._build_stage_llms", return_value={"llm": MagicMock()}),
+            patch("mira.platforms.handlers.ReviewEngine") as mock_engine_cls,
+            patch("mira.platforms.handlers.review_tracker") as mock_tracker,
+            patch("mira.dashboard.api._app_db") as mock_db,
+            patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
+            patch(
+                "mira.core.auto_merge.maybe_auto_merge",
+                new_callable=AsyncMock,
+                return_value=AutoMergeOutcome(
+                    eligible=True, approved=True, merged=True, reason="ok"
+                ),
+            ),
+        ):
+            mock_tracker.try_start.return_value = True
+            mock_db.get_repo.return_value = None
+            mock_engine_cls.return_value.review_pr = AsyncMock(return_value=_result(5))
+
+            await run_pr_review(
+                provider=provider,
+                owner="acme",
+                repo="app",
+                number=1,
+                pr_url="https://github.com/acme/app/pull/1",
+                is_private=False,
+                bot_name="mira-bot",
+            )
+
+        assert ("add", "heart") in provider.events
+        assert ("add", "rocket") in provider.events
+        assert provider.events.index(("add", "heart")) < provider.events.index(("add", "rocket"))
+
+    @pytest.mark.asyncio
+    async def test_failure_removes_eyes_and_cancel_keeps_eyes(self) -> None:
+        provider_err = _RecordingProvider()
+        cfg = MiraConfig(review=ReviewConfig(pr_reactions=True))
+
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=cfg),
+            patch("mira.platforms.handlers._build_stage_llms", return_value={"llm": MagicMock()}),
+            patch("mira.platforms.handlers.ReviewEngine") as mock_engine_cls,
+            patch("mira.platforms.handlers.review_tracker") as mock_tracker,
+            patch("mira.dashboard.api._app_db") as mock_db,
+        ):
+            mock_tracker.try_start.return_value = True
+            mock_db.get_repo.return_value = None
+            mock_engine_cls.return_value.review_pr = AsyncMock(side_effect=RuntimeError("boom"))
+
+            with pytest.raises(RuntimeError, match="boom"):
+                await run_pr_review(
+                    provider=provider_err,
+                    owner="acme",
+                    repo="app",
+                    number=1,
+                    pr_url="https://github.com/acme/app/pull/1",
+                    is_private=False,
+                    bot_name="mira-bot",
+                )
+
+        assert ("add", "eyes") in provider_err.events
+        assert ("remove", "eyes") in provider_err.events
+
+        provider_cancel = _RecordingProvider()
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=cfg),
+            patch("mira.platforms.handlers._build_stage_llms", return_value={"llm": MagicMock()}),
+            patch("mira.platforms.handlers.ReviewEngine") as mock_engine_cls,
+            patch("mira.platforms.handlers.review_tracker") as mock_tracker,
+            patch("mira.dashboard.api._app_db") as mock_db,
+        ):
+            mock_tracker.try_start.return_value = True
+            mock_db.get_repo.return_value = None
+            mock_engine_cls.return_value.review_pr = AsyncMock(side_effect=asyncio.CancelledError())
+
+            with pytest.raises(asyncio.CancelledError):
+                await run_pr_review(
+                    provider=provider_cancel,
+                    owner="acme",
+                    repo="app",
+                    number=1,
+                    pr_url="https://github.com/acme/app/pull/1",
+                    is_private=False,
+                    bot_name="mira-bot",
+                )
+
+        assert ("add", "eyes") in provider_cancel.events
+        assert ("remove", "eyes") not in provider_cancel.events
+
+    @pytest.mark.asyncio
+    async def test_disabled_pr_reactions_makes_no_calls(self) -> None:
+        provider = _RecordingProvider()
+        cfg = MiraConfig(review=ReviewConfig(pr_reactions=False))
+
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=cfg),
+            patch("mira.platforms.handlers._build_stage_llms", return_value={"llm": MagicMock()}),
+            patch("mira.platforms.handlers.ReviewEngine") as mock_engine_cls,
+            patch("mira.platforms.handlers.review_tracker") as mock_tracker,
+            patch("mira.dashboard.api._app_db") as mock_db,
+            patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
+        ):
+            mock_tracker.try_start.return_value = True
+            mock_db.get_repo.return_value = None
+            mock_engine_cls.return_value.review_pr = AsyncMock(return_value=_result(5))
+
+            await run_pr_review(
+                provider=provider,
+                owner="acme",
+                repo="app",
+                number=1,
+                pr_url="https://github.com/acme/app/pull/1",
+                is_private=False,
+                bot_name="mira-bot",
+            )
+
+        assert provider.events == []
+
+    @pytest.mark.asyncio
+    async def test_command_review_updates_reactions_and_adds_rocket(self) -> None:
+        provider = _RecordingProvider()
+        cfg = MiraConfig(
+            review=ReviewConfig(pr_reactions=True),
+            auto_merge=AutoMergeConfig(enabled=True, repos=["acme/app"]),
+        )
+
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=cfg),
+            patch(
+                "mira.platforms.handlers.is_command_allowed",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+            patch("mira.platforms.handlers._build_stage_llms", return_value={"llm": MagicMock()}),
+            patch("mira.platforms.handlers.ReviewEngine") as mock_engine_cls,
+            patch("mira.platforms.handlers.review_tracker") as mock_tracker,
+            patch(
+                "mira.core.auto_merge.maybe_auto_merge",
+                new_callable=AsyncMock,
+                return_value=AutoMergeOutcome(
+                    eligible=True, approved=True, merged=True, reason="ok"
+                ),
+            ),
+        ):
+            mock_tracker.try_start.return_value = True
+            mock_engine_cls.return_value.review_pr = AsyncMock(return_value=_result(5))
+            mock_engine_cls.return_value._pr_info = PRInfo(
+                title="PR",
+                description="",
+                base_branch="main",
+                head_branch="feat",
+                url="https://github.com/acme/app/pull/1",
+                number=1,
+                owner="acme",
+                repo="app",
+                head_sha="abc123",
+            )
+
+            await run_pr_command(
+                provider=provider,
+                owner="acme",
+                repo="app",
+                number=1,
+                pr_url="https://github.com/acme/app/pull/1",
+                question="review",
+                actor="alice",
+                bot_name="mira-bot",
+            )
+
+        assert ("add", "eyes") in provider.events
+        assert ("remove", "eyes") in provider.events
+        assert ("add", "heart") in provider.events
+        assert ("add", "rocket") in provider.events
+
+
+class TestProviderReactionWire:
+    @pytest.mark.asyncio
+    async def test_github_add_and_remove_only_own_reaction(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[str, str, Any]] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            calls.append((request.method, str(request.url), request.content.decode()))
+            if request.method == "POST":
+                return httpx.Response(201, json={"id": 42})
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"id": 10, "content": "eyes", "user": {"login": "alice"}},
+                        {"id": 42, "content": "eyes", "user": {"login": "mira-bot[bot]"}},
+                    ],
+                )
+            if request.method == "DELETE":
+                return httpx.Response(204)
+            return httpx.Response(404)
+
+        real_client = httpx.AsyncClient
+
+        def _patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = httpx.MockTransport(_handler)
+            return real_client(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", _patched_client)
+        pr_info = PRInfo(
+            title="PR",
+            description="",
+            base_branch="main",
+            head_branch="feat",
+            url="https://github.com/acme/app/pull/7",
+            number=7,
+            owner="acme",
+            repo="app",
+        )
+        gh = GitHubProvider("tok")
+        await gh.add_pr_reaction(pr_info, "eyes")
+        await gh.remove_pr_reaction(pr_info, "eyes", bot_login="mira-bot")
+
+        assert calls[0][0] == "POST"
+        assert calls[0][1].endswith("/repos/acme/app/issues/7/reactions")
+        assert '"eyes"' in calls[0][2]
+        delete_calls = [c for c in calls if c[0] == "DELETE"]
+        assert len(delete_calls) == 1
+        assert delete_calls[0][1].endswith("/repos/acme/app/issues/7/reactions/42")
+
+    @pytest.mark.asyncio
+    async def test_gitlab_maps_thumbsup_and_deletes_only_own_award(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[str, str, str]] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            calls.append((request.method, str(request.url), request.content.decode()))
+            if request.method == "POST":
+                return httpx.Response(201, json={"id": 99})
+            if request.method == "GET" and request.url.path.endswith("/user"):
+                return httpx.Response(200, json={"username": "mira-bot"})
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"id": 11, "name": "thumbsup", "user": {"username": "alice"}},
+                        {"id": 99, "name": "thumbsup", "user": {"username": "mira-bot"}},
+                    ],
+                )
+            if request.method == "DELETE":
+                return httpx.Response(204)
+            return httpx.Response(404)
+
+        real_client = httpx.AsyncClient
+
+        def _patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = httpx.MockTransport(_handler)
+            return real_client(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", _patched_client)
+        pr_info = PRInfo(
+            title="MR",
+            description="",
+            base_branch="main",
+            head_branch="feat",
+            url="https://gitlab.com/acme/app/-/merge_requests/3",
+            number=3,
+            owner="acme",
+            repo="app",
+        )
+        gl = GitLabProvider("tok")
+        await gl.add_pr_reaction(pr_info, "+1")
+        await gl.remove_pr_reaction(pr_info, "+1", bot_login="mira-bot")
+
+        assert calls[0][0] == "POST"
+        assert '"thumbsup"' in calls[0][2]
+        delete_calls = [c for c in calls if c[0] == "DELETE"]
+        assert len(delete_calls) == 1
+        assert delete_calls[0][1].endswith("/merge_requests/3/award_emoji/99")
+
+    @pytest.mark.asyncio
+    async def test_forgejo_add_and_delete_reaction(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[tuple[str, str, str]] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            calls.append((request.method, str(request.url), request.content.decode()))
+            if request.method == "POST":
+                return httpx.Response(201, json={"content": "heart"})
+            if request.method == "DELETE":
+                return httpx.Response(200)
+            return httpx.Response(404)
+
+        real_client = httpx.AsyncClient
+
+        def _patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = httpx.MockTransport(_handler)
+            return real_client(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", _patched_client)
+        pr_info = PRInfo(
+            title="PR",
+            description="",
+            base_branch="main",
+            head_branch="feat",
+            url="https://codeberg.org/acme/app/pulls/5",
+            number=5,
+            owner="acme",
+            repo="app",
+        )
+        fj = ForgejoProvider("tok")
+        await fj.add_pr_reaction(pr_info, "heart")
+        await fj.remove_pr_reaction(pr_info, "heart", bot_login="mira-bot")
+
+        assert calls[0][0] == "POST"
+        assert calls[0][1].endswith("/repos/acme/app/issues/5/reactions")
+        assert '"heart"' in calls[0][2]
+        assert calls[1][0] == "DELETE"
+        assert calls[1][1].endswith("/repos/acme/app/issues/5/reactions")
+        assert '"heart"' in calls[1][2]

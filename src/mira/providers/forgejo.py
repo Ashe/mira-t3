@@ -627,6 +627,24 @@ class ForgejoProvider(BaseProvider):
             ok=(200, 204),
         )
 
+    async def add_pr_reaction(self, pr_info: PRInfo, reaction: str) -> None:
+        await self._request(
+            "POST",
+            f"{self._repo(pr_info)}/issues/{pr_info.number}/reactions",
+            json={"content": reaction},
+            ok=(200, 201),
+        )
+
+    async def remove_pr_reaction(
+        self, pr_info: PRInfo, reaction: str, *, bot_login: str | None = None
+    ) -> None:
+        await self._request(
+            "DELETE",
+            f"{self._repo(pr_info)}/issues/{pr_info.number}/reactions",
+            json={"content": reaction},
+            ok=(200, 204, 404),
+        )
+
     async def get_discussion_root_body(self, pr_info: PRInfo, discussion_id: str) -> str:
         """The first comment of a thread/discussion. Best-effort.
 

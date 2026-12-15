@@ -121,6 +121,8 @@ review:
   profile: balanced
   # Skip automatic reviews on draft PRs/MRs (ready_for_review and @bot review still run):
   # review_drafts: false
+  # React on the PR/MR main post (👀 reviewing, 👍 4/5, ❤️ 5/5, 🚀 merged):
+  # pr_reactions: true
   walkthrough: true
   # Customize the PR walkthrough heading (Markdown links supported):
   # walkthrough_title: "[Mira](https://miracode.ai/) PR Walkthrough"

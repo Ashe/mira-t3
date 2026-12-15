@@ -4,6 +4,8 @@ none is tied to a specific platform's payload shape."""
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
 import sqlite3
@@ -251,6 +253,135 @@ async def _resolve_cross_model_stage_overrides(
         return {}
 
 
+def review_outcome_reaction(result: Any) -> str | None:
+    """Choose the PR main-post emoji reaction for a finished review.
+
+    Returns ``"heart"`` for a clean 5/5 review, ``"+1"`` for a positive but
+    imperfect review (4/5, or only suggestions/nitpicks when walkthrough is off),
+    and ``None`` for negative or incomplete reviews (<=3/5, blockers, or failed
+    chunks).
+    """
+    from mira.models import Severity
+
+    if getattr(result, "failed_chunks", None) or getattr(result, "security_failures", None):
+        return None
+
+    comments = getattr(result, "comments", None) or []
+    has_blocker = any(getattr(c, "severity", None) == Severity.BLOCKER for c in comments)
+    has_warning = any(getattr(c, "severity", None) == Severity.WARNING for c in comments)
+    if has_blocker:
+        return None
+
+    wt = getattr(result, "walkthrough", None)
+    cs = getattr(wt, "confidence_score", None) if wt is not None else None
+    score = getattr(cs, "score", None) if cs is not None else None
+    if isinstance(score, int) and not isinstance(score, bool):
+        if score >= 5 and not has_warning:
+            return "heart"
+        if score == 4:
+            return "+1"
+        return None
+
+    if has_warning:
+        return None
+    return "heart" if not comments else "+1"
+
+
+def _pr_reaction_ref(
+    owner: str,
+    repo: str,
+    number: int,
+    pr_url: str,
+    *,
+    pr_title: str = "",
+    head_sha: str = "",
+    head_branch: str = "",
+) -> Any:
+    from mira.models import PRInfo
+
+    return PRInfo(
+        title=pr_title,
+        description="",
+        base_branch="",
+        head_branch=head_branch,
+        url=pr_url,
+        number=number,
+        owner=owner,
+        repo=repo,
+        head_sha=head_sha,
+    )
+
+
+async def _safe_add_reaction(provider: Any, pr_ref: Any, reaction: str) -> None:
+    fn = getattr(provider, "add_pr_reaction", None)
+    if not callable(fn):
+        return
+    try:
+        res = fn(pr_ref, reaction)
+        if inspect.isawaitable(res):
+            await res
+    except Exception as exc:
+        logger.debug("Failed to add %r reaction on %s: %s", reaction, pr_ref.url, exc)
+
+
+async def _safe_remove_reaction(
+    provider: Any, pr_ref: Any, reaction: str, *, bot_name: str
+) -> None:
+    fn = getattr(provider, "remove_pr_reaction", None)
+    if not callable(fn):
+        return
+    try:
+        res = fn(pr_ref, reaction, bot_login=bot_name)
+        if inspect.isawaitable(res):
+            await res
+    except Exception as exc:
+        logger.debug("Failed to remove %r reaction on %s: %s", reaction, pr_ref.url, exc)
+
+
+async def _react_review_started(
+    provider: Any, pr_ref: Any, *, bot_name: str, enabled: bool
+) -> None:
+    if not enabled:
+        return
+    await asyncio.gather(
+        _safe_add_reaction(provider, pr_ref, "eyes"),
+        _safe_remove_reaction(provider, pr_ref, "+1", bot_name=bot_name),
+        _safe_remove_reaction(provider, pr_ref, "heart", bot_name=bot_name),
+        return_exceptions=True,
+    )
+
+
+async def _react_review_finished(
+    provider: Any, pr_ref: Any, result: Any, *, bot_name: str, enabled: bool
+) -> None:
+    if not enabled:
+        return
+    outcome = review_outcome_reaction(result)
+    tasks = [_safe_remove_reaction(provider, pr_ref, "eyes", bot_name=bot_name)]
+    if outcome == "heart":
+        tasks.append(_safe_add_reaction(provider, pr_ref, "heart"))
+        tasks.append(_safe_remove_reaction(provider, pr_ref, "+1", bot_name=bot_name))
+    elif outcome == "+1":
+        tasks.append(_safe_add_reaction(provider, pr_ref, "+1"))
+        tasks.append(_safe_remove_reaction(provider, pr_ref, "heart", bot_name=bot_name))
+    else:
+        tasks.append(_safe_remove_reaction(provider, pr_ref, "+1", bot_name=bot_name))
+        tasks.append(_safe_remove_reaction(provider, pr_ref, "heart", bot_name=bot_name))
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _react_review_failed(provider: Any, pr_ref: Any, *, bot_name: str, enabled: bool) -> None:
+    if not enabled:
+        return
+    await _safe_remove_reaction(provider, pr_ref, "eyes", bot_name=bot_name)
+
+
+async def _react_pr_merged(provider: Any, pr_ref: Any, *, enabled: bool) -> None:
+    if not enabled:
+        return
+    await _safe_add_reaction(provider, pr_ref, "rocket")
+
+
 async def _maybe_run_auto_merge(
     *,
     config: Any,
@@ -270,7 +401,7 @@ async def _maybe_run_auto_merge(
     try:
         from mira.core.auto_merge import maybe_auto_merge
 
-        await maybe_auto_merge(
+        outcome = await maybe_auto_merge(
             cfg=config.auto_merge,
             provider=provider,
             owner=owner,
@@ -283,6 +414,9 @@ async def _maybe_run_auto_merge(
             platform=platform,
             reviewer_label=result.reviewer_label,
         )
+        if outcome.merged:
+            pr_ref = _pr_reaction_ref(owner, repo, number, pr_url, head_sha=head_sha)
+            await _react_pr_merged(provider, pr_ref, enabled=config.review.pr_reactions is True)
     except Exception as exc:
         logger.warning("Auto-merge evaluation failed for %s: %s", pr_url, exc)
 
@@ -306,8 +440,6 @@ async def run_pr_review(
     through the ``provider`` abstraction and the engine, so it's the same for
     every platform.
     """
-    import asyncio
-
     repo_full = f"{owner}/{repo}"
     current_task = asyncio.current_task()
 
@@ -319,8 +451,14 @@ async def run_pr_review(
         logger.info("Review already in progress for %s, skipping", pr_url)
         return
 
+    pr_ref = _pr_reaction_ref(
+        owner, repo, number, pr_url, pr_title=pr_title, head_sha=head_sha, head_branch=head_branch
+    )
+    reactions_enabled = False
     try:
         config = load_config()
+        reactions_enabled = config.review.pr_reactions is True
+        await _react_review_started(provider, pr_ref, bot_name=bot_name, enabled=reactions_enabled)
         if isinstance(config.review.profile, str) and config.review.profile.strip():
             from mira.llm.t3code.profiles import apply_review_profile
 
@@ -366,6 +504,7 @@ async def run_pr_review(
         logger.info("Review cancelled (superseded by newer commit) for %s", pr_url)
         raise
     except Exception as exc:
+        await _react_review_failed(provider, pr_ref, bot_name=bot_name, enabled=reactions_enabled)
         review_tracker.fail(repo_full, number, str(exc), head_sha=head_sha)
         raise
 
@@ -511,6 +650,9 @@ async def run_pr_command(
         if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
             logger.info("Review already in progress for %s, skipping", pr_url)
             return
+        pr_ref = _pr_reaction_ref(owner, repo, number, pr_url, pr_title=pr_title)
+        reactions_enabled = config.review.pr_reactions is True
+        await _react_review_started(provider, pr_ref, bot_name=bot_name, enabled=reactions_enabled)
         logger.info(
             "review-rest on %s by @%s — %d file(s)", pr_url, actor, len(progress.skipped_paths)
         )
@@ -520,7 +662,12 @@ async def run_pr_command(
                 provider, pr_ref, res, bot_name=bot_name, enabled=reactions_enabled
             )
             review_tracker.complete(repo_full, number, t3_sessions=res.t3_sessions)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
+            await _react_review_failed(
+                provider, pr_ref, bot_name=bot_name, enabled=reactions_enabled
+            )
             review_tracker.fail(repo_full, number, str(exc))
             raise
     elif is_review:
@@ -533,6 +680,9 @@ async def run_pr_command(
         if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
             logger.info("Review already in progress for %s, skipping", pr_url)
             return
+        pr_ref = _pr_reaction_ref(owner, repo, number, pr_url, pr_title=pr_title)
+        reactions_enabled = config.review.pr_reactions is True
+        await _react_review_started(provider, pr_ref, bot_name=bot_name, enabled=reactions_enabled)
         logger.info(
             "Re-review triggered for %s by @%s (profile=%s)",
             pr_url,
@@ -545,9 +695,16 @@ async def run_pr_command(
                 provider, pr_ref, res, bot_name=bot_name, enabled=reactions_enabled
             )
             review_tracker.complete(repo_full, number, t3_sessions=res.t3_sessions)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
+            await _react_review_failed(
+                provider, pr_ref, bot_name=bot_name, enabled=reactions_enabled
+            )
             review_tracker.fail(repo_full, number, str(exc))
             raise
+        # The SHA review_pr fetched before reviewing. Never re-fetch here: a push
+        # during the review would pin auto-merge to unreviewed code. Empty fails closed.
         cmd_head_sha = getattr(getattr(engine, "_pr_info", None), "head_sha", "") or ""
         await _maybe_run_auto_merge(
             config=config,

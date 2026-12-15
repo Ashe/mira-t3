@@ -417,6 +417,11 @@ class ReviewConfig(BaseModel):
     # allowing explicit `@bot review` commands on a draft.
     review_drafts: bool = False
 
+    # React on the PR/MR main post to show review status: 👀 while reviewing,
+    # removed on negative outcome (<=3/5), 👍 on positive non-perfect (4/5),
+    # ❤️ on 5/5, and 🚀 when auto-merged.
+    pr_reactions: bool = True
+
     # Optional named review profile ("fast", "balanced", "deep", "security",
     # or a custom profile defined in `review.profiles`).
     profile: str | None = None
