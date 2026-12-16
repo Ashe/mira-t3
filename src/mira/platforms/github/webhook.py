@@ -8,6 +8,7 @@ import hmac
 import logging
 import os
 import re
+import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -1157,6 +1158,20 @@ async def handle_repo_renamed(
     old = payload.get("changes", {}).get("repository", {}).get("name", {}).get("from", "")
     if not (owner and old and new) or old == new:
         return
+    move_renamed_repo(owner, old, new)
+
+
+# The webhook and a repo sync can move the same repo at once.
+_rename_lock = threading.Lock()
+
+
+def move_renamed_repo(owner: str, old: str, new: str) -> bool:
+    """Move a repo's index, registry row, history and merge policy from ``old`` to ``new``."""
+    with _rename_lock:
+        return _move_renamed_repo(owner, old, new)
+
+
+def _move_renamed_repo(owner: str, old: str, new: str) -> bool:
     # Index first: the registry decides which name the dashboard resolves. Each step
     # is one transaction; a failed registry step moves the index back, so the repo's
     # data never ends up split across both names.
@@ -1164,17 +1179,22 @@ async def handle_repo_renamed(
         rename_repo_index(owner, old, new)
     except Exception:
         logger.exception("Error renaming index %s/%s -> %s; nothing moved", owner, old, new)
-        return
+        return False
+    from mira.fork.merge_policy import renamed_policy_key
+
     try:
-        _get_app_db().rename_repo(owner, old, new)
+        _get_app_db().rename_repo(
+            owner, old, new, setting_keys=(renamed_policy_key(owner, old, new),)
+        )
     except Exception:
         logger.exception("Error renaming repo %s/%s -> %s; moving index back", owner, old, new)
         try:
             rename_repo_index(owner, new, old)
         except Exception:
             logger.exception("Could not move index for %s/%s back to %s", owner, new, old)
-        return
+        return False
     logger.info("Renamed repo %s/%s -> %s/%s", owner, old, owner, new)
+    return True
 
 
 async def handle_repos_added(

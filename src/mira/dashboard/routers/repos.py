@@ -80,13 +80,16 @@ async def sync_repos(request: Request) -> dict:
 
     import asyncio as _asyncio
 
+    from mira.fork.repo_rename import LookupInconclusive, renamed_to
     from mira.platforms.github.auth import GitHubAppAuth
-    from mira.platforms.github.webhook import _count_files_for_repos
+    from mira.platforms.github.webhook import _count_files_for_repos, move_renamed_repo
 
     auth = GitHubAppAuth(app_id=app_id, private_key=private_key)
 
     # Collect repos currently accessible via GitHub App
     actual_repos: set[tuple[str, str]] = set()
+    reached: set[int] = set()
+    unlisted: set[int] = set()
     installations_reachable = False
     try:
         installations = await auth.list_installations()
@@ -102,7 +105,9 @@ async def sync_repos(request: Request) -> dict:
                 # and skip. Without this, a stale/revoked installation would
                 # cause us to treat the DB as fully empty and wipe it below.
                 logger.warning("Skipping installation %s in sync: %s", inst_id, exc)
+                unlisted.add(inst_id)
                 continue
+            reached.add(inst_id)
             for r in repos_list:
                 full_name = str(r.get("full_name", ""))
                 if "/" in full_name:
@@ -121,21 +126,51 @@ async def sync_repos(request: Request) -> dict:
     # auth failure, misconfigured App ID, or transient GitHub outage would wipe
     # user data. Require positive confirmation before pruning.
     removed = 0
+    renamed = 0
     if installations_reachable and actual_repos:
         # Startup sync precedes the uninstall prompt. Keep the mapping until
         # the admin decides whether to erase this installation's history.
         pending = {iid for iid, _ in _api._app_db.list_pending_uninstalls()}
         for db_repo in _api._app_db.list_repos():
             # This sync only reconciles GitHub installations — leave GitLab rows alone.
-            if db_repo.platform != "github" or db_repo.installation_id in pending:
+            # An installation whose listing failed says nothing about its repos.
+            if (
+                db_repo.platform != "github"
+                or db_repo.installation_id in pending
+                or db_repo.installation_id in unlisted
+            ):
                 continue
             if (db_repo.owner, db_repo.repo) not in actual_repos:
+                # A rename whose webhook was missed: move the data, don't start over.
+                # Only repos of an installation listed above can be asked about.
+                if db_repo.installation_id in reached:
+                    try:
+                        new_name = await renamed_to(
+                            auth, db_repo.installation_id, db_repo.owner, db_repo.repo
+                        )
+                    except LookupInconclusive as exc:
+                        logger.warning(
+                            "Keeping %s/%s until a later sync: rename check failed (%s)",
+                            db_repo.owner,
+                            db_repo.repo,
+                            exc,
+                        )
+                        continue
+                    if new_name and (db_repo.owner, new_name) in actual_repos:
+                        # A failed move left everything under the old name; keep it
+                        # registered so the next sync retries.
+                        if await _asyncio.to_thread(
+                            move_renamed_repo, db_repo.owner, db_repo.repo, new_name
+                        ):
+                            renamed += 1
+                        continue
                 _api._app_db.unregister_repo(db_repo.owner, db_repo.repo, platform=db_repo.platform)
                 removed += 1
 
     return {
         "synced": len(actual_repos),
         "removed": removed,
+        "renamed": renamed,
         "installations_reachable": installations_reachable,
     }
 

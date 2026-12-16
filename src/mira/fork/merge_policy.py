@@ -62,3 +62,8 @@ def save_policy(owner: str, repo: str, policy: MergePolicy) -> None:
     if _app_db is None:
         raise RuntimeError("dashboard database is not available")
     _app_db.set_setting(_key(owner, repo), policy.model_dump_json())
+
+
+def renamed_policy_key(owner: str, old: str, new: str) -> tuple[str, str]:
+    """The ``(old, new)`` settings keys a repo rename moves the policy between."""
+    return _key(owner, old), _key(owner, new)
