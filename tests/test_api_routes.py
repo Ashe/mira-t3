@@ -90,6 +90,8 @@ EXPECTED_ROUTES = {
     ("/api/settings/models", "PUT"),
     ("/api/settings/t3code", "PUT"),
     ("/api/settings/t3code/status", "GET"),
+    ("/api/repos/{owner:path}/{repo}/merge-policy", "GET"),
+    ("/api/repos/{owner:path}/{repo}/merge-policy", "PUT"),
     ("/api/setup/complete", "POST"),
     ("/api/setup/status", "GET"),
     ("/api/stats", "GET"),

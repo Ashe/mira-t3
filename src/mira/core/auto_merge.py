@@ -256,6 +256,24 @@ async def _has_fix_rounds(
     return await compare(base_sha, first_reviewed) in ("ahead", "diverged")
 
 
+async def _has_commits_by(
+    client: httpx.AsyncClient, owner: str, repo: str, number: int, logins: list[str]
+) -> bool:
+    """Return True when a PR commit is authored by one of ``logins``.
+
+    Fails safe: if the commit list cannot be read, report True so nothing is squashed.
+    """
+    if not logins:
+        return False
+    commits, _err = await _fetch_paginated(
+        client, f"/repos/{owner}/{repo}/pulls/{number}/commits", params={"per_page": 100}
+    )
+    if commits is None:
+        return True
+    wanted = {login.lower() for login in logins}
+    return any(str((c.get("author") or {}).get("login") or "").lower() in wanted for c in commits)
+
+
 async def _has_human_changes_requested(
     client: httpx.AsyncClient,
     owner: str,
@@ -442,13 +460,20 @@ async def maybe_auto_merge(
         )
         approved = False
         merged = False
-        method = cfg.method
+        from mira.fork.merge_policy import load_policy
+
+        policy = load_policy(owner, repo)
+        method = cfg.method if policy.method == "inherit" else policy.method
         if method == "auto":
             base_sha = str((pr.get("base") or {}).get("sha") or "")
             fix_rounds = await _has_fix_rounds(
                 client, owner, repo, number, bot_name, expected_sha, base_sha
             )
             method = "squash" if fix_rounds else "merge"
+        if method == "squash" and await _has_commits_by(
+            client, owner, repo, number, policy.keep_commits_for
+        ):
+            method = "merge"
         superseded = AutoMergeOutcome(eligible=False, reason="superseded by a newer evaluation")
 
         if cfg.approve:
