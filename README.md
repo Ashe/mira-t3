@@ -1,3 +1,36 @@
+> [!NOTE]
+> **This is a fork of [miracodeai/mira](https://github.com/miracodeai/mira).** It runs reviews through the models you already pay for in [T3 Code](https://github.com/pingdotgg/t3code) (Codex, Claude, Gemini and others) instead of a per-token API key. Everything below this note is the upstream README, unchanged. Setup for the fork is in [docs/t3code-integration.md](docs/t3code-integration.md).
+
+## What this fork adds
+
+**Models through T3 Code**
+- T3 Code provider over MCP with OAuth, so reviews use your existing subscriptions.
+- Per-stage routing: index summaries, review, verification and security passes can each use a different model.
+- Cross-model review: the reviewer is picked from a different model family than the one that wrote the PR (found through the T3 thread linked to the PR).
+- Fallback chain: when a model fails or hits its usage limit, the next one in the list takes over.
+- The walkthrough footer names every model that ran.
+- A warning in the dashboard when a newer version of a pinned model ships.
+- On startup, T3 threads left behind by a crash are cleaned up.
+
+**Auto-merge**
+- Approves and merges a PR once the review score passes, after checking head SHA, labels, excluded paths, human change requests and unresolved threads.
+- Waits for running CI instead of skipping, and keeps those waits across restarts.
+- `method: auto` squashes only when the PR needed review fix rounds, otherwise merges.
+- Per-repo merge policy in the dashboard, including a list of users whose commits are never squashed (for projects that grade per-author commit history).
+
+**Reviews and the bot**
+- Review profiles from PR comments: `@mira deep-review`, `security-review`, `fast-review`, or `review --profile <name>`.
+- A bot with a custom App name still answers to `@mira` and `@miracodeai`.
+- Resolved review threads are passed back to the model as quoted data, so it doesn't raise them again.
+- Emoji reactions on the PR show review state and auto-merge progress.
+
+**Running it**
+- An MCP control server and `mira t3` CLI commands, so an agent in T3 Code can check status, switch models and start indexing.
+- T3 Code settings and model discovery in the dashboard.
+- Docker Compose stack for T3 Code and a workflow that syncs from upstream.
+
+---
+
 <p align="center">
   <img src=".github/assets/logo.png" alt="Mira logo" width="120" />
 </p>
