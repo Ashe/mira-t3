@@ -326,7 +326,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "mira_rules_list",
-        "description": "List Mira review rules (global, repo-specific, or learned rules).",
+        "description": "List Mira review rules (global, repo-specific, or learned rules, which the dashboard calls Learnings).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -342,7 +342,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "mira_rules_manage",
-        "description": "Create, toggle, or delete a global/repo review rule, or approve/reject a learned rule.",
+        "description": "Create, toggle, or delete a global/repo review rule, or approve/reject a learned rule (a pending item on the dashboard's Learnings page).",
         "inputSchema": {
             "type": "object",
             "properties": {
