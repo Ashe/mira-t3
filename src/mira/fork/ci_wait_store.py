@@ -7,8 +7,10 @@ live checks (head SHA, CI, threads, labels, files) all run again on GitHub.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
 import time
 from functools import partial
 from typing import Any
@@ -59,6 +61,91 @@ def drop(key: str) -> None:
             _write(entries)
     except Exception as exc:
         logger.warning("Could not remove CI wait for %s: %s", key, exc)
+
+
+_resumes: set[asyncio.Task[int]] = set()
+
+
+# Everything resume_pending_waits reads from a saved wait.
+_FIELDS = (
+    "platform",
+    "owner",
+    "repo",
+    "number",
+    "pr_url",
+    "head_sha",
+    "bot_name",
+    "score",
+    "wait_until",
+)
+
+
+def _readable(entry: object, platform: str) -> bool:
+    """Whether a resume could read this wait: every field there, and in the right shape."""
+    if not isinstance(entry, dict) or not all(f in entry for f in _FIELDS):
+        return False
+    if entry["platform"] != platform:
+        return False  # resume_pending_waits drops other platforms
+    try:
+        int(entry["number"]), int(entry["score"]), float(entry["wait_until"])
+    except Exception:  # TypeError, ValueError, OverflowError: a resume would fail too
+        return False
+    text = ("platform", "owner", "repo", "pr_url", "head_sha", "bot_name")
+    return all(isinstance(entry[f], str) and entry[f] for f in text)
+
+
+def follow_rename(app_auth: Any, owner: str, old: str, new: str, platform: str = "github") -> int:
+    """Move a renamed repo's CI waits to the new name and restart them there.
+
+    A running wait still calls GitHub with the old name, which only answers some of
+    those calls with a redirect, so it is cancelled and resumed from its saved entry.
+    """
+    from mira.fork import reactions
+
+    prefix = f"{platform}:{owner}/{old}#".lower()
+    old_url = re.compile(rf"/{re.escape(owner)}/{re.escape(old)}/", re.IGNORECASE)
+    entries = load()
+    moved: list[str] = []
+    for key, entry in list(entries.items()):
+        if not key.lower().startswith(prefix):
+            continue
+        if not _readable(entry, platform):
+            logger.warning("Leaving unreadable CI wait %s in place", key)
+            continue
+        del entries[key]
+        moved.append(key)
+        new_key = f"{platform}:{owner}/{new}#{entry['number']}"
+        clashes = [k for k in entries if k.lower() == new_key.lower()]
+        # A wait the PR already started under the new name is newer and wins; an
+        # unreadable entry there does not, and is replaced.
+        if any(_readable(entries[k], platform) for k in clashes):
+            continue
+        for k in clashes:
+            del entries[k]
+        entries[new_key] = {
+            **entry,
+            "owner": owner,
+            "repo": new,
+            "pr_url": old_url.sub(f"/{owner}/{new}/", str(entry["pr_url"]), count=1),
+        }
+    if not moved:
+        return 0
+    try:
+        _write(entries)  # one write: every wait moves, or none does
+    except Exception as exc:
+        logger.warning("Could not move CI waits for %s/%s -> %s: %s", owner, old, new, exc)
+        return 0
+    for key in moved:
+        # Clearing the generation first keeps the cancelled wait from dropping the entry.
+        reactions._ci_generation.pop(key, None)
+        task = reactions._ci_waits.pop(key, None)
+        if task is not None:
+            task.cancel()
+    if app_auth is not None:
+        task = asyncio.get_running_loop().create_task(resume_pending_waits(app_auth))
+        _resumes.add(task)
+        task.add_done_callback(_resumes.discard)
+    return len(moved)
 
 
 async def _installation_id(app_auth: Any, owner: str, repo: str) -> int:

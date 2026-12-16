@@ -216,3 +216,97 @@ async def test_expired_cleanup_keeps_a_wait_a_newer_review_saved(
     ):
         await ci_wait_store.resume_pending_waits(AsyncMock())
     assert ci_wait_store.load()["github:acme/app#2"] == fresh
+
+
+@pytest.mark.asyncio
+async def test_rename_moves_a_running_wait_to_the_new_name(
+    db: _FakeDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with patch("mira.core.auto_merge.maybe_auto_merge", AsyncMock(return_value=PENDING)):
+        await reactions.maybe_run_auto_merge(**_kwargs())
+    old_wait = reactions._ci_waits[KEY]
+    deadline = ci_wait_store.load()[KEY]["wait_until"]
+    other = {**ci_wait_store.load()[KEY], "repo": "other"}
+    ci_wait_store.save("github:acme/other#7", other)
+    resume = AsyncMock(return_value=1)
+    monkeypatch.setattr(ci_wait_store, "resume_pending_waits", resume)
+
+    assert ci_wait_store.follow_rename(object(), "acme", "app", "app2") == 1
+    for _ in range(3):  # let the cancelled wait run its done callback
+        await asyncio.sleep(0)
+
+    assert old_wait.cancelled()
+    saved = ci_wait_store.load()
+    assert KEY not in saved and saved["github:acme/other#7"] == other
+    moved = saved["github:acme/app2#7"]
+    assert moved["repo"] == "app2"
+    assert moved["pr_url"] == "https://github.com/acme/app2/pull/7"
+    assert moved["wait_until"] == deadline
+    resume.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_rename_keeps_everything_when_the_save_fails(
+    db: _FakeDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with patch("mira.core.auto_merge.maybe_auto_merge", AsyncMock(return_value=PENDING)):
+        await reactions.maybe_run_auto_merge(**_kwargs())
+    wait = reactions._ci_waits[KEY]
+
+    def broken(entries: dict) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ci_wait_store, "_write", broken)
+    assert ci_wait_store.follow_rename(object(), "acme", "app", "app2") == 0
+    assert not wait.cancelled() and KEY in ci_wait_store.load()
+    await _stop(wait)
+
+
+@pytest.mark.asyncio
+async def test_rename_skips_bad_entries_and_keeps_a_newer_wait(
+    db: _FakeDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def wait(number: int, url: str, **extra: Any) -> dict[str, Any]:
+        base = {"platform": "github", "owner": "Acme", "repo": "App", "head_sha": "abc"}
+        return {
+            **base,
+            "number": number,
+            "pr_url": url,
+            "bot_name": "b",
+            "score": 5,
+            "wait_until": time.time() + 60,
+            **extra,
+        }
+
+    good = wait(7, "https://github.com/Acme/App/pull/7")
+    newer = wait(7, "https://github.com/acme/app2/pull/7", head_sha="new")
+    ci_wait_store._write(
+        {
+            "github:Acme/App#7": good,
+            "github:acme/app#8": "garbage",
+            "github:Acme/App2#7": newer,
+            "github:acme/app#9": wait(9, "https://github.com/Acme/App/pull/9"),
+            # Unusable for a resume (bad number), so it does not count as newer.
+            "github:ACME/app2#9": {**wait(9, "https://github.com/acme/app2/pull/9"), "number": "x"},
+            "github:acme/app2#10": {
+                **wait(10, "https://github.com/acme/app2/pull/10"),
+                "score": 1e309,
+            },
+            "github:acme/app#10": wait(10, "https://github.com/Acme/App/pull/10"),
+            "github:acme/app2#11": {**wait(11, "x"), "platform": "gitlab"},
+            "github:acme/app#11": wait(11, "https://github.com/Acme/App/pull/11"),
+        }
+    )
+    monkeypatch.setattr(ci_wait_store, "resume_pending_waits", AsyncMock(return_value=0))
+
+    assert ci_wait_store.follow_rename(object(), "acme", "app", "app2") == 4
+
+    saved = ci_wait_store.load()
+    assert saved["github:acme/app#8"] == "garbage"
+    assert saved["github:Acme/App2#7"] == newer and "github:acme/app2#7" not in saved
+    assert saved["github:acme/app2#9"]["pr_url"] == "https://github.com/acme/app2/pull/9"
+    assert saved["github:acme/app2#9"]["owner"] == "acme"
+    assert "github:ACME/app2#9" not in saved
+    assert saved["github:acme/app2#10"]["score"] == 5  # overflowing entry replaced
+    assert saved["github:acme/app2#11"]["platform"] == "github"
+    assert "github:Acme/App#7" not in saved
