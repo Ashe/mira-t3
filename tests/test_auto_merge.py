@@ -77,6 +77,7 @@ class _MockGitHubMergeApi:
         reviews: list[dict[str, Any]] | None = None,
         commits: list[str] | None = None,
         base_commits: list[str] | None = None,
+        commit_authors: list[str] | None = None,
         check_runs: list[dict[str, Any]] | None = None,
         commit_statuses: list[dict[str, Any]] | None = None,
         approve_status: int = 200,
@@ -100,6 +101,7 @@ class _MockGitHubMergeApi:
         self.reviews = reviews or []
         self.commits = commits or ["abc12345"]
         self.base_commits = base_commits or []
+        self.commit_authors = commit_authors or ["octo-dev"]
         self.check_runs = (
             check_runs
             if check_runs is not None
@@ -133,6 +135,14 @@ class _MockGitHubMergeApi:
             )
         if method == "GET" and path == "/repos/octo-org/demo-app/pulls/7/reviews":
             return httpx.Response(200, json=self.reviews)
+        if method == "GET" and path == "/repos/octo-org/demo-app/pulls/7/commits":
+            return httpx.Response(
+                200,
+                json=[
+                    {"sha": f"c{i}", "author": {"login": a}}
+                    for i, a in enumerate(self.commit_authors)
+                ],
+            )
         if method == "GET" and path.startswith("/repos/octo-org/demo-app/compare/"):
             base, _, head = path.rsplit("/", 1)[1].partition("...")
             if "missing0" in (base, head):
@@ -604,3 +614,89 @@ async def test_auto_method_squashes_only_after_fix_rounds(
     assert outcome.merged is True
     assert api.merge_payloads[0]["merge_method"] == expected_method
     assert ("commit_title" in api.merge_payloads[0]) is (expected_method == "squash")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("policy", "authors", "expected_method"),
+    [
+        # A teammate's commits are kept one by one.
+        ({"method": "squash", "keep_commits_for": ["Pablo-X"]}, ["luvcie", "pablo-x"], "merge"),
+        # Only the owner's commits: squash as configured.
+        ({"method": "squash", "keep_commits_for": ["pablo-x"]}, ["luvcie"], "squash"),
+        # The repo method overrides mira.yaml (which says squash in this test).
+        ({"method": "rebase"}, ["luvcie"], "rebase"),
+        ({}, ["luvcie"], "squash"),
+    ],
+)
+async def test_repo_merge_policy_picks_the_method(
+    monkeypatch: pytest.MonkeyPatch,
+    policy: dict[str, Any],
+    authors: list[str],
+    expected_method: str,
+) -> None:
+    from mira.fork import merge_policy
+
+    monkeypatch.setattr(
+        merge_policy, "load_policy", lambda *_: merge_policy.MergePolicy.model_validate(policy)
+    )
+    api = _MockGitHubMergeApi(commit_authors=authors)
+    outcome = await maybe_auto_merge(
+        cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"], method="squash"),
+        provider=_DummyProvider(),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://github.com/octo-org/demo-app/pull/7",
+        head_sha="abc12345",
+        result=_clean_result(score=5),
+        bot_name="mira-bot",
+        transport=httpx.MockTransport(api.handler),
+    )
+    assert outcome.merged is True
+    assert api.merge_payloads[0]["merge_method"] == expected_method
+
+
+@pytest.mark.asyncio
+async def test_unreadable_commit_list_never_squashes_protected_authors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mira.fork import merge_policy
+
+    monkeypatch.setattr(
+        merge_policy,
+        "load_policy",
+        lambda *_: merge_policy.MergePolicy(method="squash", keep_commits_for=["pablo-x"]),
+    )
+    api = _MockGitHubMergeApi()
+    original = api.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/pulls/7/commits"):
+            return httpx.Response(500, json={"message": "boom"})
+        return original(request)
+
+    await maybe_auto_merge(
+        cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"]),
+        provider=_DummyProvider(),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://github.com/octo-org/demo-app/pull/7",
+        head_sha="abc12345",
+        result=_clean_result(score=5),
+        bot_name="mira-bot",
+        transport=httpx.MockTransport(handler),
+    )
+    assert api.merge_payloads[0]["merge_method"] == "merge"
+
+
+def test_merge_policy_validates_usernames() -> None:
+    from pydantic import ValidationError
+
+    from mira.fork.merge_policy import MergePolicy
+
+    policy = MergePolicy(keep_commits_for=[" @dbvrnylh ", "mira-aure", "DBVRNYLH", ""])
+    assert policy.keep_commits_for == ["dbvrnylh", "mira-aure"]
+    with pytest.raises(ValidationError):
+        MergePolicy(keep_commits_for=["not a login!"])

@@ -25,6 +25,7 @@ import { Input } from "@/components/ui/input"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { DependenciesTable } from "@/components/dashboard/dependencies-table"
+import { MergePolicyCard } from "@/components/dashboard/merge-policy-card"
 import { api, type BaseBranchPolicy, type ReviewContextModel } from "@/lib/api"
 import { useAuth } from "@/lib/auth-context"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
@@ -681,6 +682,7 @@ function RepoDetailPageContent({
               )}
             </CardContent>
           </Card>
+          <MergePolicyCard key={`${owner}/${repo}`} owner={owner} repo={repo} />
         </TabsContent>
 
         {/* Dependencies — packages declared in manifests (npm, pip, docker, etc.) */}

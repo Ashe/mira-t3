@@ -273,3 +273,27 @@ def set_t3code_settings(body: T3CodeSettingsUpdate, request: Request) -> dict:
         _api._app_db.set_global_review_overrides(overrides)
 
     return {"ok": True}
+
+
+@router.get("/api/repos/{owner:path}/{repo}/merge-policy")
+def get_merge_policy(owner: str, repo: str) -> dict:
+    """The per-repo auto-merge method and the logins whose commits are never squashed."""
+    from mira.fork.merge_policy import load_policy
+
+    return load_policy(owner, repo).model_dump()
+
+
+@router.put("/api/repos/{owner:path}/{repo}/merge-policy")
+def set_merge_policy(owner: str, repo: str, body: dict, request: Request) -> dict:
+    """Store the per-repo merge policy; used by the next auto-merge, no restart needed."""
+    _require_admin(request)
+    from pydantic import ValidationError
+
+    from mira.fork.merge_policy import MergePolicy, save_policy
+
+    try:
+        policy = MergePolicy.model_validate(body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=exc.errors()[0]["msg"]) from exc
+    save_policy(owner, repo, policy)
+    return policy.model_dump()
