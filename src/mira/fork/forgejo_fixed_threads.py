@@ -49,7 +49,8 @@ def instance_id(api_url: str) -> str:
     try:
         url = urlsplit(api_url.strip())
         host = (url.hostname or "").lower()
-        port = url.port or _DEFAULT_PORTS.get(url.scheme.lower())
+        # An explicit port is used as given, so ":0" is rejected below, never defaulted.
+        port = url.port if url.port is not None else _DEFAULT_PORTS.get(url.scheme.lower())
     except ValueError:
         raise error from None
     if not host or not port:

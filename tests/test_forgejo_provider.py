@@ -741,6 +741,7 @@ class TestReviewThreads:
         [
             "https://user:s3cret-token@/api/v1",  # no host
             "https://user:s3cret-token@forge.example.invalid:99999/api/v1",  # bad port
+            "https://user:s3cret-token@forge.example.invalid:0/api/v1",  # port 0
             "https://user:s3cret-token@[::1/api/v1",  # broken IPv6
             "ftp://user:s3cret-token@forge.example.invalid/api/v1",  # no known port
         ],
