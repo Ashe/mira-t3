@@ -39,6 +39,9 @@ class AutoMergeConfig(BaseModel):
     exclude_paths: list[str] = Field(
         default_factory=lambda: [
             ".github/workflows/**",
+            # Forgejo Actions reads its workflows from these.
+            ".forgejo/workflows/**",
+            ".gitea/workflows/**",
             ".mira.yaml",
             ".mira.yml",
             "**/migrations/**",

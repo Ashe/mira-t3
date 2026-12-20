@@ -700,3 +700,404 @@ def test_merge_policy_validates_usernames() -> None:
     assert policy.keep_commits_for == ["dbvrnylh", "mira-aure"]
     with pytest.raises(ValidationError):
         MergePolicy(keep_commits_for=["not a login!"])
+
+
+# ── Forgejo ──────────────────────────────────────────────────────────
+
+_FJ_API = "https://forge.example.test/api/v1"
+_FJ_REPO = "/api/v1/repos/octo-org/demo-app"
+
+
+class _DummyForgejoProvider(_DummyProvider):
+    _api = _FJ_API
+
+    async def _resolve_token(self) -> str:
+        return "fj_test_token"
+
+
+class _MockForgejoMergeApi:
+    """Forgejo's REST shapes: statuses not check runs, REQUEST_CHANGES, POST merge."""
+
+    def __init__(
+        self,
+        *,
+        pr_overrides: dict[str, Any] | None = None,
+        files_pages: list[list[Any]] | None = None,
+        reviews: list[dict[str, Any]] | None = None,
+        commits: list[str] | None = None,
+        commit_authors: list[str] | None = None,
+        statuses: list[dict[str, Any]] | None = None,
+        approve_status: int = 200,
+        merge_status: int = 200,
+    ) -> None:
+        self.pr: dict[str, Any] = {
+            "state": "open",
+            "draft": False,
+            "merged": False,
+            "mergeable": True,
+            "head": {"sha": "abc12345", "repo": {"full_name": "octo-org/demo-app"}},
+            "base": {"sha": "base0000", "repo": {"full_name": "octo-org/demo-app"}},
+            "user": {"login": "octo-dev", "username": "octo-dev"},
+            "labels": [],
+            "title": "feat: add widget",
+            "body": "Adds the widget.",
+        }
+        if pr_overrides:
+            self.pr.update(pr_overrides)
+        self.files_pages = files_pages or [["src/app.ts"]]
+        self.reviews = reviews or []
+        self.commits = commits or ["abc12345"]
+        self.commit_authors = commit_authors or ["octo-dev"]
+        self.statuses = (
+            statuses
+            if statuses is not None
+            else [
+                # Mira's own status: still pending while the review finishes, never blocks.
+                {"context": "Mira", "status": "pending"},
+                {"context": "ci/build", "status": "success"},
+            ]
+        )
+        self.approve_status = approve_status
+        self.merge_status = merge_status
+        self.requests: list[httpx.Request] = []
+        self.approved_payloads: list[dict[str, Any]] = []
+        self.merge_payloads: list[dict[str, Any]] = []
+
+    def _paged(self, request: httpx.Request, pages: list[list[Any]]) -> httpx.Response:
+        page = int(request.url.params.get("page", "1"))
+        items = pages[page - 1] if 1 <= page <= len(pages) else []
+        headers: dict[str, str] = {}
+        if page < len(pages):
+            next_url = f"https://forge.example.test{request.url.path}?limit=50&page={page + 1}"
+            headers["Link"] = f'<{next_url}>; rel="next"'
+        return httpx.Response(200, json=items, headers=headers)
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        method = request.method
+        if method == "GET" and path == f"{_FJ_REPO}/pulls/7":
+            return httpx.Response(200, json=self.pr)
+        if method == "GET" and path == f"{_FJ_REPO}/pulls/7/files":
+            pages = [
+                [f if isinstance(f, dict) else {"filename": f} for f in p] for p in self.files_pages
+            ]
+            return self._paged(request, pages)
+        if method == "GET" and path == f"{_FJ_REPO}/pulls/7/reviews":
+            return httpx.Response(200, json=self.reviews)
+        if method == "GET" and path == f"{_FJ_REPO}/pulls/7/commits":
+            # The last author wrote any commits beyond the given authors.
+            authors = self.commit_authors + [self.commit_authors[-1]] * len(self.commits)
+            return httpx.Response(
+                200,
+                json=[
+                    {"sha": sha, "author": {"login": author}}
+                    for sha, author in zip(self.commits, authors, strict=False)
+                ],
+            )
+        if method == "GET" and path == f"{_FJ_REPO}/commits/abc12345/status":
+            # Forgejo's combined status: each entry carries its state as "status".
+            return httpx.Response(
+                200, json={"state": "pending", "statuses": self.statuses, "total_count": 1}
+            )
+        if method == "POST" and path == f"{_FJ_REPO}/pulls/7/reviews":
+            self.approved_payloads.append(json.loads(request.content.decode("utf-8")))
+            if self.approve_status >= 400:
+                return httpx.Response(
+                    self.approve_status, json={"message": "approve your own pull is not allowed"}
+                )
+            return httpx.Response(200, json={"id": 101, "state": "APPROVED"})
+        if method == "POST" and path == f"{_FJ_REPO}/pulls/7/merge":
+            self.merge_payloads.append(json.loads(request.content.decode("utf-8")))
+            if self.merge_status >= 400:
+                return httpx.Response(self.merge_status, json={"message": "head out of date"})
+            return httpx.Response(200)
+        return httpx.Response(404, json={"message": f"Unhandled {method} {path}"})
+
+
+async def _forgejo_merge(
+    api: _MockForgejoMergeApi,
+    cfg: AutoMergeConfig | None = None,
+    *,
+    provider: Any = None,
+    score: int = 5,
+    bot_name: str = "mira",
+) -> Any:
+    return await maybe_auto_merge(
+        cfg=cfg or AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"]),
+        provider=provider or _DummyForgejoProvider(),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://forge.example.test/octo-org/demo-app/pulls/7",
+        head_sha="abc12345",
+        result=_clean_result(score=score, reviewer_label="6.2 Sol (high)"),
+        bot_name=bot_name,
+        platform="forgejo",
+        transport=httpx.MockTransport(api.handler),
+    )
+
+
+@pytest.mark.asyncio
+async def test_forgejo_happy_path_approves_and_sha_locked_squashes() -> None:
+    api = _MockForgejoMergeApi()
+    cfg = AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"], method="squash")
+    outcome = await _forgejo_merge(api, cfg)
+    assert (outcome.eligible, outcome.approved, outcome.merged) == (True, True, True)
+    # Talks to the Forgejo API URL with Forgejo's token scheme.
+    assert all(str(r.url).startswith(f"{_FJ_API}/") for r in api.requests)
+    assert all(r.headers["Authorization"] == "token fj_test_token" for r in api.requests)
+    assert api.approved_payloads[0]["event"] == "APPROVED"
+    assert api.approved_payloads[0]["commit_id"] == "abc12345"
+    assert api.merge_payloads[0] == {
+        "Do": "squash",
+        "head_commit_id": "abc12345",
+        "MergeTitleField": "feat: add widget (#7)",
+        "MergeMessageField": "Adds the widget.",
+    }
+
+
+@pytest.mark.asyncio
+async def test_forgejo_plain_merge_is_pinned_to_the_reviewed_sha() -> None:
+    api = _MockForgejoMergeApi()
+    outcome = await _forgejo_merge(api)
+    assert outcome.merged is True
+    assert api.merge_payloads[0] == {"Do": "merge", "head_commit_id": "abc12345"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides", "expected_fragment"),
+    [
+        ({"pr_overrides": {"state": "closed"}}, "PR state"),
+        ({"pr_overrides": {"draft": True}}, "draft"),
+        ({"pr_overrides": {"merged": True}}, "already merged"),
+        ({"pr_overrides": {"mergeable": False}}, "merge conflicts"),
+        (
+            {
+                "pr_overrides": {
+                    "head": {"sha": "new99999", "repo": {"full_name": "octo-org/demo-app"}}
+                }
+            },
+            "SHA moved",
+        ),
+        (
+            {
+                "pr_overrides": {
+                    "head": {"sha": "abc12345", "repo": {"full_name": "attacker/demo-app"}}
+                }
+            },
+            "external fork",
+        ),
+        ({"pr_overrides": {"labels": [{"name": "do-not-merge"}]}}, "blocked by label"),
+        ({"files_pages": [["db/migrations/001.sql"]]}, "exclude_paths"),
+        ({"files_pages": [[".forgejo/workflows/ci.yml"]]}, "exclude_paths"),
+        # The excluded file only shows up on the second page of the file list.
+        ({"files_pages": [["src/app.ts"], ["db/migrations/002.sql"]]}, "exclude_paths"),
+        (
+            {
+                "files_pages": [
+                    [{"filename": "src/x.sql", "previous_filename": "db/migrations/003.sql"}]
+                ]
+            },
+            "exclude_paths",
+        ),
+        (
+            {"reviews": [{"user": {"login": "teammate"}, "state": "REQUEST_CHANGES"}]},
+            "requested changes",
+        ),
+        # A later dismissed review does not mask an earlier active change request.
+        (
+            {
+                "reviews": [
+                    {"user": {"login": "teammate"}, "state": "REQUEST_CHANGES"},
+                    {"user": {"login": "teammate"}, "state": "APPROVED", "dismissed": True},
+                ]
+            },
+            "requested changes",
+        ),
+        ({"statuses": [{"context": "ci/build", "status": "failure"}]}, "commit status"),
+        ({"statuses": [{"context": "ci/build", "status": "error"}]}, "commit status"),
+        ({"statuses": [{"context": "ci/build", "status": "warning"}]}, "commit status"),
+        ({"statuses": [{"context": "ci/build", "status": "pending"}]}, "commit status"),
+    ],
+)
+async def test_forgejo_blocks_unsafe_live_pr_states(
+    overrides: dict[str, Any], expected_fragment: str
+) -> None:
+    api = _MockForgejoMergeApi(**overrides)
+    outcome = await _forgejo_merge(api)
+    assert outcome.eligible is False
+    assert expected_fragment in outcome.reason
+    assert api.approved_payloads == []
+    assert api.merge_payloads == []
+
+
+@pytest.mark.asyncio
+async def test_forgejo_dismissed_change_request_does_not_block() -> None:
+    api = _MockForgejoMergeApi(
+        reviews=[{"user": {"login": "teammate"}, "state": "REQUEST_CHANGES", "dismissed": True}]
+    )
+    outcome = await _forgejo_merge(api)
+    assert outcome.merged is True
+
+
+@pytest.mark.asyncio
+async def test_forgejo_ci_pending_is_worth_waiting_for_and_failure_wins() -> None:
+    pending = _MockForgejoMergeApi(statuses=[{"context": "ci/build", "status": "pending"}])
+    outcome = await _forgejo_merge(pending)
+    assert outcome.ci_pending is True
+
+    failed = _MockForgejoMergeApi(
+        statuses=[
+            {"context": "ci/lint", "status": "pending"},
+            {"context": "ci/build", "status": "failure"},
+        ]
+    )
+    outcome = await _forgejo_merge(failed)
+    assert outcome.ci_pending is False
+    assert "'ci/build'" in outcome.reason
+
+
+@pytest.mark.asyncio
+async def test_forgejo_failed_mira_status_is_not_counted_as_ci() -> None:
+    # Mira's own status describes the review, which the eligibility checks already judged.
+    api = _MockForgejoMergeApi(statuses=[{"context": "Mira", "status": "failure"}])
+    outcome = await _forgejo_merge(api)
+    assert outcome.merged is True
+
+
+@pytest.mark.asyncio
+async def test_forgejo_blocks_low_confidence_before_any_api_call() -> None:
+    api = _MockForgejoMergeApi()
+    outcome = await _forgejo_merge(api, score=4)
+    assert outcome.eligible is False
+    assert "4/5" in outcome.reason
+    assert api.requests == []
+
+
+@pytest.mark.asyncio
+async def test_forgejo_blocks_unresolved_threads_and_disallowed_author() -> None:
+    api = _MockForgejoMergeApi()
+    outcome = await _forgejo_merge(api, provider=_DummyForgejoProvider(unresolved=[object()]))
+    assert "unresolved bot review thread" in outcome.reason
+
+    cfg = AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"], allowed_authors=["someone"])
+    outcome = await _forgejo_merge(_MockForgejoMergeApi(), cfg)
+    assert "allowed_authors" in outcome.reason
+    assert api.merge_payloads == []
+
+
+@pytest.mark.asyncio
+async def test_forgejo_refused_self_approval_fails_cleanly_without_merging() -> None:
+    api = _MockForgejoMergeApi(pr_overrides={"user": {"login": "mira"}}, approve_status=422)
+    outcome = await _forgejo_merge(api)
+    assert (outcome.eligible, outcome.approved, outcome.merged) == (True, False, False)
+    assert "HTTP 422" in outcome.reason
+    assert "PR author" in outcome.reason
+    assert api.merge_payloads == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "fragment"),
+    [
+        (409, "Forgejo refused merge (HTTP 409)"),
+        (405, "Forgejo refused merge (HTTP 405)"),
+        (403, "Forgejo token lacks permission"),
+    ],
+)
+async def test_forgejo_refused_merge_reports_why(status: int, fragment: str) -> None:
+    api = _MockForgejoMergeApi(merge_status=status)
+    outcome = await _forgejo_merge(api)
+    assert (outcome.approved, outcome.merged) == (True, False)
+    assert fragment in outcome.reason
+
+
+@pytest.mark.asyncio
+async def test_forgejo_needs_a_provider_with_a_token_and_api_url() -> None:
+    api = _MockForgejoMergeApi()
+    outcome = await _forgejo_merge(api, provider=_DummyProvider())  # no Forgejo API URL
+    assert outcome.eligible is False
+    assert "Forgejo token" in outcome.reason
+    assert api.requests == []
+
+
+def _fj_review(sha: str, login: str = "mira", state: str = "COMMENT", id_: int = 0) -> dict:
+    return {"id": id_, "user": {"login": login}, "state": state, "commit_id": sha}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reviews", "commits", "expected_method"),
+    [
+        # Fix commits pushed on top of the first reviewed commit: squash them away.
+        (
+            [_fj_review("old11111", id_=1), _fj_review("abc12345", id_=2)],
+            ["old11111", "abc12345"],
+            "squash",
+        ),
+        # Listed newest first: still the oldest review decides.
+        (
+            [_fj_review("abc12345", id_=2), _fj_review("old11111", id_=1)],
+            ["old11111", "abc12345"],
+            "squash",
+        ),
+        # Reviewed once at the head: keep the author's commits.
+        ([_fj_review("abc12345")], ["first000", "abc12345"], "merge"),
+        # Force-pushed (or absorbed by base): the reviewed commit left the PR, keep commits.
+        ([_fj_review("gone9999", id_=1), _fj_review("abc12345", id_=2)], ["abc12345"], "merge"),
+        # Only a human reviewed the older commit.
+        ([_fj_review("old11111", login="octo-dev")], ["old11111", "abc12345"], "merge"),
+        # A review request for the bot is not a review.
+        (
+            [_fj_review("old11111", state="REQUEST_REVIEW", id_=1), _fj_review("abc12345", id_=2)],
+            ["old11111", "abc12345"],
+            "merge",
+        ),
+    ],
+)
+async def test_forgejo_auto_method_squashes_only_after_fix_rounds(
+    reviews: list[dict[str, Any]], commits: list[str], expected_method: str
+) -> None:
+    api = _MockForgejoMergeApi(reviews=reviews, commits=commits)
+    cfg = AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"], method="auto")
+    outcome = await _forgejo_merge(api, cfg)
+    assert outcome.merged is True
+    assert api.merge_payloads[0]["Do"] == expected_method
+    assert ("MergeTitleField" in api.merge_payloads[0]) is (expected_method == "squash")
+
+
+@pytest.mark.asyncio
+async def test_forgejo_repo_merge_policy_keeps_a_teammates_commits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mira.fork import merge_policy
+
+    monkeypatch.setattr(
+        merge_policy,
+        "load_policy",
+        lambda *_: merge_policy.MergePolicy(method="squash", keep_commits_for=["pablo-x"]),
+    )
+    api = _MockForgejoMergeApi(commits=["c1", "abc12345"], commit_authors=["luvcie", "pablo-x"])
+    outcome = await _forgejo_merge(api)
+    assert outcome.merged is True
+    assert api.merge_payloads[0]["Do"] == "merge"
+
+
+@pytest.mark.asyncio
+async def test_unsupported_platform_is_skipped() -> None:
+    outcome = await maybe_auto_merge(
+        cfg=AutoMergeConfig(enabled=True),
+        provider=_DummyProvider(),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://gitlab.example.test/octo-org/demo-app/-/merge_requests/7",
+        head_sha="abc12345",
+        result=_clean_result(score=5),
+        bot_name="mira",
+        platform="gitlab",
+    )
+    assert outcome.eligible is False
+    assert "github and forgejo" in outcome.reason

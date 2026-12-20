@@ -1,9 +1,12 @@
-"""Greptile-inspired safe auto-approve and auto-merge engine for GitHub PRs.
+"""Greptile-inspired safe auto-approve and auto-merge engine for GitHub and Forgejo PRs.
 
 All policy settings live under deployment-only ``auto_merge`` config (stripped
 from untrusted per-repo ``.mira.yaml`` overlays). Before approving or merging,
 every safety invariant is verified against both the review result and live
-GitHub PR state, and the merge call is atomically pinned to ``head_sha``.
+PR state, and the merge call is atomically pinned to ``head_sha``.
+
+The two platforms share one engine. The few API calls that differ (CI status,
+fix-round detection, the approve event and the merge call) sit behind ``_Forge``.
 """
 
 from __future__ import annotations
@@ -29,6 +32,9 @@ _GITHUB_API_URL = os.environ.get("MIRA_GITHUB_API_URL", "https://api.github.com"
 _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 _MAX_GITHUB_PAGES = 30
+_GITHUB_PAGE = {"per_page": 100}
+# Forgejo caps page size at its MAX_RESPONSE_ITEMS (50 by default) and pages by Link header.
+_FORGEJO_PAGE = {"limit": 50}
 
 
 @dataclass(frozen=True)
@@ -78,7 +84,7 @@ async def _fetch_paginated(
     params: dict[str, Any] | None = None,
     items_key: str | None = None,
 ) -> tuple[list[dict[str, Any]] | None, str | None]:
-    """Fetch all pages of a GitHub REST list endpoint; fails closed if capped."""
+    """Fetch all pages of a GitHub or Forgejo REST list endpoint; fails closed if capped."""
     collected: list[dict[str, Any]] = []
     next_url: str | None = url
     next_params = params
@@ -206,6 +212,72 @@ async def _check_ci_status(
     return True, "ci ok", False
 
 
+async def _check_forgejo_ci_status(
+    client: httpx.AsyncClient,
+    owner: str,
+    repo: str,
+    head_sha: str,
+) -> tuple[bool, str, bool]:
+    """Verify no external Forgejo commit status is failing or pending.
+
+    Forgejo has no check runs: CI (Forgejo Actions included) reports commit statuses,
+    and so does Mira itself under the ``Mira`` context, which is skipped.
+    Returns ``(ok, reason, pending)`` like :func:`_check_ci_status`.
+    """
+    contexts, err = await _fetch_paginated(
+        client,
+        f"/repos/{owner}/{repo}/commits/{head_sha}/status",
+        params=_FORGEJO_PAGE,
+        items_key="statuses",
+    )
+    if contexts is None:
+        return False, f"could not query commit status ({err})", False
+    # A failure anywhere wins over a still-running job, so it ends any CI wait at once.
+    pending_reason = ""
+    for ctx in contexts:
+        name = str(ctx.get("context") or "")
+        if name == CHECK_RUN_NAME:
+            continue
+        # Each status carries its state as "status" (the combined object uses "state").
+        ctx_state = str(ctx.get("status") or ctx.get("state") or "")
+        if ctx_state == "pending":
+            pending_reason = pending_reason or f"commit status {name!r} is 'pending'"
+        elif ctx_state != "success":
+            return False, f"commit status {name!r} is {ctx_state!r}", False
+
+    if pending_reason:
+        return False, pending_reason, True
+    return True, "ci ok", False
+
+
+def _login(user: Any) -> str:
+    """A user's login, from GitHub's ``login`` or Forgejo's ``login``/``username``."""
+    user = user or {}
+    return str(user.get("login") or user.get("username") or "")
+
+
+async def _first_bot_reviewed_commit(
+    client: httpx.AsyncClient, owner: str, repo: str, number: int, bot_login: str, page: dict
+) -> str:
+    """The commit of the bot's earliest review on the PR, or "" if none (or unreadable)."""
+    reviews, _err = await _fetch_paginated(
+        client, f"/repos/{owner}/{repo}/pulls/{number}/reviews", params=page
+    )
+    bot_norm = bot_login.removesuffix("[bot]").lower()
+    # Oldest first. Forgejo also lists review requests as REQUEST_REVIEW entries: not reviews.
+    ordered = sorted(reviews or [], key=lambda rev: int(rev.get("id") or 0))
+    return next(
+        (
+            str(rev.get("commit_id"))
+            for rev in ordered
+            if rev.get("commit_id")
+            and str(rev.get("state") or "").upper() != "REQUEST_REVIEW"
+            and _login(rev.get("user")).removesuffix("[bot]").lower() == bot_norm
+        ),
+        "",
+    )
+
+
 async def _has_fix_rounds(
     client: httpx.AsyncClient,
     owner: str,
@@ -221,19 +293,8 @@ async def _has_fix_rounds(
     base branch already absorbed (stacked PRs) is no longer part of this PR, so both
     keep their commits. Lookup errors fall back to False (plain merge).
     """
-    reviews, _err = await _fetch_paginated(
-        client, f"/repos/{owner}/{repo}/pulls/{number}/reviews", params={"per_page": 100}
-    )
-    bot_norm = bot_login.removesuffix("[bot]").lower()
-    first_reviewed = next(
-        (
-            str(rev.get("commit_id"))
-            for rev in reviews or []
-            if rev.get("commit_id")
-            and str((rev.get("user") or {}).get("login") or "").removesuffix("[bot]").lower()
-            == bot_norm
-        ),
-        "",
+    first_reviewed = await _first_bot_reviewed_commit(
+        client, owner, repo, number, bot_login, _GITHUB_PAGE
     )
     if not first_reviewed or first_reviewed == head_sha:
         return False
@@ -256,8 +317,42 @@ async def _has_fix_rounds(
     return await compare(base_sha, first_reviewed) in ("ahead", "diverged")
 
 
+async def _has_forgejo_fix_rounds(
+    client: httpx.AsyncClient,
+    owner: str,
+    repo: str,
+    number: int,
+    bot_login: str,
+    head_sha: str,
+    base_sha: str,
+) -> bool:
+    """Forgejo version of :func:`_has_fix_rounds`.
+
+    Forgejo's compare endpoint has no ahead/behind status, but the PR commit list is
+    exactly the commits on head that base lacks: the first reviewed commit is still
+    part of the PR (not force-pushed away, not absorbed by base) when it is listed.
+    Lookup errors fall back to False (plain merge).
+    """
+    first_reviewed = await _first_bot_reviewed_commit(
+        client, owner, repo, number, bot_login, _FORGEJO_PAGE
+    )
+    if not first_reviewed or first_reviewed == head_sha:
+        return False
+    commits, _err = await _fetch_paginated(
+        client,
+        f"/repos/{owner}/{repo}/pulls/{number}/commits",
+        params={**_FORGEJO_PAGE, "files": "false", "verification": "false"},
+    )
+    return any(str(c.get("sha") or "") == first_reviewed for c in commits or [])
+
+
 async def _has_commits_by(
-    client: httpx.AsyncClient, owner: str, repo: str, number: int, logins: list[str]
+    client: httpx.AsyncClient,
+    owner: str,
+    repo: str,
+    number: int,
+    logins: list[str],
+    page: dict[str, Any] = _GITHUB_PAGE,
 ) -> bool:
     """Return True when a PR commit is authored by one of ``logins``.
 
@@ -266,12 +361,12 @@ async def _has_commits_by(
     if not logins:
         return False
     commits, _err = await _fetch_paginated(
-        client, f"/repos/{owner}/{repo}/pulls/{number}/commits", params={"per_page": 100}
+        client, f"/repos/{owner}/{repo}/pulls/{number}/commits", params=page
     )
     if commits is None:
         return True
     wanted = {login.lower() for login in logins}
-    return any(str((c.get("author") or {}).get("login") or "").lower() in wanted for c in commits)
+    return any(_login(c.get("author")).lower() in wanted for c in commits)
 
 
 async def _has_human_changes_requested(
@@ -280,28 +375,107 @@ async def _has_human_changes_requested(
     repo: str,
     number: int,
     bot_login: str,
+    page: dict[str, Any] = _GITHUB_PAGE,
 ) -> bool:
     """Return True if the latest decisive human review on the PR requested changes."""
     reviews, _err = await _fetch_paginated(
         client,
         f"/repos/{owner}/{repo}/pulls/{number}/reviews",
-        params={"per_page": 100},
+        params=page,
     )
     if reviews is None:
         return True  # fail closed
     latest_by_user: dict[str, str] = {}
     bot_norm = bot_login.removesuffix("[bot]").lower()
     for rev in reviews:
-        user = rev.get("user") or {}
-        login = str(user.get("login") or "").removesuffix("[bot]").lower()
+        login = _login(rev.get("user")).removesuffix("[bot]").lower()
         if not login or login == bot_norm:
             continue
         state = str(rev.get("state") or "").upper()
+        # Forgejo names it REQUEST_CHANGES and keeps the state of a dismissed review,
+        # flagging it with "dismissed" instead.
+        if state == "REQUEST_CHANGES":
+            state = "CHANGES_REQUESTED"
+        if rev.get("dismissed"):
+            state = "DISMISSED"
         # A dismissed review has its own state rewritten to DISMISSED: skip it so it
         # neither blocks nor masks an earlier still-active CHANGES_REQUESTED.
         if state in {"APPROVED", "CHANGES_REQUESTED"}:
             latest_by_user[login] = state
     return any(state == "CHANGES_REQUESTED" for state in latest_by_user.values())
+
+
+@dataclass(frozen=True)
+class _Forge:
+    """The few REST details where GitHub and Forgejo differ; the engine shares the rest."""
+
+    label: str
+    api_url: str
+    headers: dict[str, str]
+    page: dict[str, Any]
+    approve_event: str
+    check_ci: Callable[..., Any]
+    has_fix_rounds: Callable[..., Any]
+    forbidden_msg: str
+
+    def merge_call(
+        self, method: str, sha: str, pr: dict[str, Any], number: int
+    ) -> tuple[str, dict[str, Any]]:
+        """The HTTP verb and body of a merge pinned to ``sha``."""
+        title = f"{pr.get('title') or ''} (#{number})".strip()
+        message = str(pr.get("body") or "")
+        if self.label == "Forgejo":
+            # Forgejo refuses the merge when the head no longer matches head_commit_id.
+            body: dict[str, Any] = {"Do": method, "head_commit_id": sha}
+            if method == "squash":
+                body["MergeTitleField"] = title
+                body["MergeMessageField"] = message
+            return "POST", body
+        body = {"sha": sha, "merge_method": method}
+        if method == "squash":
+            # One commit named after the PR, instead of GitHub's list of fix commits.
+            body["commit_title"] = title
+            body["commit_message"] = message
+        return "PUT", body
+
+
+async def _forge_for(platform: str, provider: Any) -> _Forge | str:
+    """The platform's API details and token, or why auto-merge cannot run on it."""
+    resolve_token = getattr(provider, "_resolve_token", None)
+    if platform == "github":
+        if resolve_token is None:
+            return "provider does not expose GitHub token"
+        return _Forge(
+            label="GitHub",
+            api_url=_GITHUB_API_URL,
+            headers=_github_headers(await resolve_token()),
+            page=_GITHUB_PAGE,
+            approve_event="APPROVE",
+            check_ci=_check_ci_status,
+            has_fix_rounds=_has_fix_rounds,
+            forbidden_msg=(
+                "GitHub App lacks Contents: Read & write permission to merge "
+                "(HTTP 403). Update permissions in GitHub App settings and accept on installation."
+            ),
+        )
+    if platform == "forgejo":
+        api_url = str(getattr(provider, "_api", "") or "").rstrip("/")
+        if resolve_token is None or not api_url:
+            return "provider does not expose Forgejo token"
+        return _Forge(
+            label="Forgejo",
+            api_url=api_url,
+            headers={"Authorization": f"token {await resolve_token()}"},
+            page=_FORGEJO_PAGE,
+            approve_event="APPROVED",
+            check_ci=_check_forgejo_ci_status,
+            has_fix_rounds=_has_forgejo_fix_rounds,
+            forbidden_msg=(
+                "Forgejo token lacks permission to merge (HTTP 403). The bot account needs "
+                "write access to the repo and must be allowed to merge into the base branch."
+            ),
+        )
+    return f"auto_merge only supports github and forgejo (got {platform})"
 
 
 async def maybe_auto_merge(
@@ -320,11 +494,11 @@ async def maybe_auto_merge(
     transport: httpx.AsyncBaseTransport | None = None,
     still_current: Callable[[], bool] | None = None,
 ) -> AutoMergeOutcome:
-    """Evaluate all safety guardrails and optionally approve + SHA-locked merge a GitHub PR."""
+    """Evaluate all safety guardrails and optionally approve + SHA-locked merge a PR."""
     repo_full = f"{owner}/{repo}"
-    if platform != "github":
+    if platform not in ("github", "forgejo"):
         return AutoMergeOutcome(
-            eligible=False, reason=f"auto_merge only supports github (got {platform})"
+            eligible=False, reason=f"auto_merge only supports github and forgejo (got {platform})"
         )
 
     ok, reason = check_review_eligibility(cfg, repo_full, result)
@@ -333,14 +507,13 @@ async def maybe_auto_merge(
             logger.info("Auto-merge skipped for %s: %s", pr_url, reason)
         return AutoMergeOutcome(eligible=False, reason=reason)
 
-    resolve_token = getattr(provider, "_resolve_token", None)
-    if resolve_token is None:
-        return AutoMergeOutcome(eligible=False, reason="provider does not expose GitHub token")
-    token = await resolve_token()
+    forge = await _forge_for(platform, provider)
+    if isinstance(forge, str):
+        return AutoMergeOutcome(eligible=False, reason=forge)
 
     async with httpx.AsyncClient(
-        base_url=_GITHUB_API_URL,
-        headers=_github_headers(token),
+        base_url=forge.api_url,
+        headers=forge.headers,
         timeout=20.0,
         transport=transport,
     ) as client:
@@ -392,11 +565,11 @@ async def maybe_auto_merge(
                 logger.info("Auto-merge skipped for %s: %s", pr_url, msg)
                 return AutoMergeOutcome(eligible=False, reason=msg)
 
-        # Ensure no excluded file slipped into GitHub's live file list (all pages).
+        # Ensure no excluded file slipped into the live file list (all pages).
         files_list, files_err = await _fetch_paginated(
             client,
             f"/repos/{owner}/{repo}/pulls/{number}/files",
-            params={"per_page": 100},
+            params=forge.page,
         )
         if files_list is None:
             return AutoMergeOutcome(
@@ -413,7 +586,7 @@ async def maybe_auto_merge(
                     logger.info("Auto-merge skipped for %s: %s", pr_url, msg)
                     return AutoMergeOutcome(eligible=False, reason=msg)
 
-        if await _has_human_changes_requested(client, owner, repo, number, bot_name):
+        if await _has_human_changes_requested(client, owner, repo, number, bot_name, forge.page):
             msg = "human reviewer requested changes"
             logger.info("Auto-merge skipped for %s: %s", pr_url, msg)
             return AutoMergeOutcome(eligible=False, reason=msg)
@@ -448,7 +621,7 @@ async def maybe_auto_merge(
                 )
 
         if cfg.require_ci_success:
-            ci_ok, ci_reason, ci_pending = await _check_ci_status(client, owner, repo, expected_sha)
+            ci_ok, ci_reason, ci_pending = await forge.check_ci(client, owner, repo, expected_sha)
             if not ci_ok:
                 logger.info("Auto-merge skipped for %s: %s", pr_url, ci_reason)
                 return AutoMergeOutcome(eligible=False, reason=ci_reason, ci_pending=ci_pending)
@@ -466,12 +639,12 @@ async def maybe_auto_merge(
         method = cfg.method if policy.method == "inherit" else policy.method
         if method == "auto":
             base_sha = str((pr.get("base") or {}).get("sha") or "")
-            fix_rounds = await _has_fix_rounds(
+            fix_rounds = await forge.has_fix_rounds(
                 client, owner, repo, number, bot_name, expected_sha, base_sha
             )
             method = "squash" if fix_rounds else "merge"
         if method == "squash" and await _has_commits_by(
-            client, owner, repo, number, policy.keep_commits_for
+            client, owner, repo, number, policy.keep_commits_for, forge.page
         ):
             method = "merge"
         superseded = AutoMergeOutcome(eligible=False, reason="superseded by a newer evaluation")
@@ -502,7 +675,7 @@ async def maybe_auto_merge(
                 f"/repos/{owner}/{repo}/pulls/{number}/reviews",
                 json={
                     "commit_id": expected_sha,
-                    "event": "APPROVE",
+                    "event": forge.approve_event,
                     "body": approve_body,
                 },
             )
@@ -511,19 +684,18 @@ async def maybe_auto_merge(
                 logger.info("Auto-approved %s at %s", pr_url, expected_sha[:8])
             else:
                 msg = f"auto-approve failed (HTTP {approve_resp.status_code}): {approve_resp.text[:200]}"
+                if forge.label == "Forgejo" and approve_resp.status_code == 422:
+                    # Forgejo will not let a PR's author approve it (or approve a stale commit).
+                    msg += f" (Forgejo refuses approvals from the PR author; author is {author!r})"
                 logger.warning("Auto-approve failed for %s: %s", pr_url, msg)
                 return AutoMergeOutcome(eligible=True, approved=False, merged=False, reason=msg)
 
         if cfg.merge:
             if still_current is not None and not still_current():
                 return AutoMergeOutcome(eligible=False, approved=approved, reason=superseded.reason)
-            merge_body: dict[str, Any] = {"sha": expected_sha, "merge_method": method}
-            if method == "squash":
-                # One commit named after the PR, instead of GitHub's list of fix commits.
-                merge_body["commit_title"] = f"{pr.get('title') or ''} (#{number})".strip()
-                merge_body["commit_message"] = str(pr.get("body") or "")
-            merge_resp = await client.put(
-                f"/repos/{owner}/{repo}/pulls/{number}/merge", json=merge_body
+            merge_verb, merge_body = forge.merge_call(method, expected_sha, pr, number)
+            merge_resp = await client.request(
+                merge_verb, f"/repos/{owner}/{repo}/pulls/{number}/merge", json=merge_body
             )
             if merge_resp.status_code < 300:
                 merged = True
@@ -535,15 +707,13 @@ async def maybe_auto_merge(
                     score,
                 )
             elif merge_resp.status_code == 403:
-                msg = (
-                    "GitHub App lacks Contents: Read & write permission to merge "
-                    "(HTTP 403). Update permissions in GitHub App settings and accept on installation."
-                )
+                msg = forge.forbidden_msg
                 logger.warning("Auto-merge rejected for %s: %s", pr_url, msg)
                 return AutoMergeOutcome(eligible=True, approved=approved, merged=False, reason=msg)
             elif merge_resp.status_code in (405, 409):
                 msg = (
-                    f"GitHub refused merge (HTTP {merge_resp.status_code}): {merge_resp.text[:200]}"
+                    f"{forge.label} refused merge (HTTP {merge_resp.status_code}): "
+                    f"{merge_resp.text[:200]}"
                 )
                 logger.info("Auto-merge deferred for %s: %s", pr_url, msg)
                 return AutoMergeOutcome(eligible=True, approved=approved, merged=False, reason=msg)

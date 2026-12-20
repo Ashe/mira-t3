@@ -526,7 +526,10 @@ class TestProviderReactionWire:
 
 
 @pytest.mark.asyncio
-async def test_auto_merge_waits_for_running_ci_then_merges(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("platform", ["github", "forgejo"])
+async def test_auto_merge_waits_for_running_ci_then_merges(
+    monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
     from mira.fork import reactions
 
     monkeypatch.setattr(reactions, "CI_POLL_SECONDS", 0)
@@ -553,7 +556,7 @@ async def test_auto_merge_waits_for_running_ci_then_merges(monkeypatch: pytest.M
             head_sha="abc12345",
             result=_result(5),
             bot_name="mira-bot",
-            platform="github",
+            platform=platform,
         )
         # The first check returns immediately; the wait continues in the background.
         assert mock_merge.await_count == 1
