@@ -1053,6 +1053,14 @@ async def test_forgejo_unknown_token_account_exempts_no_mira_status() -> None:
     assert "commit status 'Mira'" in outcome.reason
     assert api.merge_payloads == []
 
+    # Nor does Mira's own success stand in for CI that never ran.
+    api = _MockForgejoMergeApi(
+        statuses=[{"context": "Mira", "status": "success", "creator": _MIRA_BOT}]
+    )
+    outcome = await _forgejo_merge(api, provider=_Provider())
+    assert (outcome.ci_pending, outcome.reason) == (True, "no CI status reported yet")
+    assert api.merge_payloads == []
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

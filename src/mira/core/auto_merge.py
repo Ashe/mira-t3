@@ -248,8 +248,9 @@ async def _check_forgejo_ci_status(
     """Verify no external Forgejo commit status is failing or pending.
 
     Forgejo has no check runs: CI (Forgejo Actions included) reports commit statuses,
-    and so does Mira itself under the ``Mira`` context. That status is skipped only when
-    one of ``bot_logins`` created it: anyone else's ``Mira`` status counts as CI.
+    and so does Mira itself under the ``Mira`` context. That status is skipped when one
+    of ``bot_logins`` created it. Any other ``Mira`` status still blocks when failing or
+    pending, but never counts as the CI run that ``require_ci_success`` asks for.
     Returns ``(ok, reason, pending)`` like :func:`_check_ci_status`.
     """
     contexts, err = await _fetch_paginated(
@@ -268,7 +269,10 @@ async def _check_forgejo_ci_status(
         creator = _login(ctx.get("creator")).removesuffix("[bot]").lower()
         if name == CHECK_RUN_NAME and creator and creator in bot_logins:
             continue
-        seen_ci = True
+        # A "Mira" status we cannot attribute to Mira's account can still block, but it
+        # never proves CI ran: that could be Mira's own review status.
+        if name != CHECK_RUN_NAME:
+            seen_ci = True
         # Each status carries its state as "status" (the combined object uses "state").
         ctx_state = str(ctx.get("status") or ctx.get("state") or "")
         if ctx_state == "pending":
