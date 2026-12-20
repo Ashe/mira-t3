@@ -534,6 +534,14 @@ class ForgejoProvider(BaseProvider):
             for comment in comments:
                 yield (review, comment)
 
+    def _fixed_threads_instance(self) -> str | None:
+        """This Forgejo instance's key for Mira's fixed-thread record, if it has one."""
+        try:
+            return forgejo_fixed_threads.instance_id(self._api)
+        except ValueError as exc:
+            logger.warning("Not using Forgejo fixed-thread records: %s", exc)
+            return None
+
     async def get_all_bot_threads(
         self, pr_info: PRInfo, bot_login: str | None = None
     ) -> list[BotThreadRecord]:
@@ -543,10 +551,11 @@ class ForgejoProvider(BaseProvider):
         id is the thread id. A thread counts as resolved when someone resolved
         the conversation in Forgejo's web UI (``resolver`` is set), or when
         Mira's fix verification confirmed it fixed (see ``resolve_threads``).
+        A comment without a usable id still counts, under an id that can never
+        be recorded fixed, so it keeps blocking until it is resolved in the UI.
         """
         bot_identities = {n for n in (await self._self_username(), bot_login) if n}
-        records: list[BotThreadRecord] = []
-        fixed = forgejo_fixed_threads.load(pr_info.owner, pr_info.repo, pr_info.number)
+        found: list[tuple[str | None, dict[str, Any], dict[str, Any]]] = []
 
         try:
             async for review, comment in self._iter_review_comments(pr_info):
@@ -558,22 +567,32 @@ class ForgejoProvider(BaseProvider):
                 if bot_identities and comment_user not in bot_identities:
                     continue
 
-                comment_id = str(comment.get("id") or "")
-                if not comment_id:
-                    continue
-                records.append(
-                    BotThreadRecord(
-                        thread_id=comment_id,
-                        path=comment.get("path") or "",
-                        line=_comment_line(comment),
-                        body=comment.get("body") or "",
-                        is_resolved=bool(comment.get("resolver")) or comment_id in fixed,
-                        is_outdated=bool(review.get("stale")),
-                    )
+                found.append(
+                    (forgejo_fixed_threads.valid_comment_id(comment.get("id")), review, comment)
                 )
         except Exception as e:
             raise ProviderError(f"Failed to fetch PR reviews: {e}") from e
 
+        instance = self._fixed_threads_instance()
+        fixed = (
+            forgejo_fixed_threads.load(
+                instance, pr_info.owner, pr_info.repo, pr_info.number, [c for c, _, _ in found]
+            )
+            if instance
+            else set()
+        )
+        records: list[BotThreadRecord] = []
+        for n, (comment_id, review, comment) in enumerate(found):
+            records.append(
+                BotThreadRecord(
+                    thread_id=comment_id or f"no-id:{review.get('id')}:{n}",
+                    path=comment.get("path") or "",
+                    line=_comment_line(comment),
+                    body=comment.get("body") or "",
+                    is_resolved=bool(comment.get("resolver")) or comment_id in fixed,
+                    is_outdated=bool(review.get("stale")),
+                )
+            )
         return records
 
     async def get_unresolved_bot_threads(
@@ -594,8 +613,14 @@ class ForgejoProvider(BaseProvider):
         comment ids are saved in the app database instead, and
         ``get_all_bot_threads`` treats them as resolved from then on, also after
         a restart. The conversation itself stays open in Forgejo's web UI.
+        Only real comment ids are saved: a thread without one stays open.
         """
-        saved = forgejo_fixed_threads.add(pr_info.owner, pr_info.repo, pr_info.number, thread_ids)
+        instance = self._fixed_threads_instance()
+        if not instance:
+            return 0
+        saved = forgejo_fixed_threads.add(
+            instance, pr_info.owner, pr_info.repo, pr_info.number, thread_ids
+        )
         if saved:
             logger.info(
                 "Recorded %d Forgejo thread(s) on %s as resolved by Mira", saved, pr_info.url

@@ -1547,12 +1547,13 @@ async def test_github_unresolved_thread_ignores_forgejo_fixed_record(_app_db: An
     from mira.fork import forgejo_fixed_threads
 
     # The same owner/repo#number and thread id recorded as fixed on Forgejo.
-    assert forgejo_fixed_threads.add("octo-org", "demo-app", 7, ["t1"]) == 1
+    instance = forgejo_fixed_threads.instance_id(_FJ_API)
+    assert forgejo_fixed_threads.add(instance, "octo-org", "demo-app", 7, ["123"]) == 1
 
     api = _MockGitHubMergeApi()
     outcome = await maybe_auto_merge(
         cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"]),
-        provider=_DummyProvider(unresolved=[{"id": "t1"}]),
+        provider=_DummyProvider(unresolved=[{"id": "123"}]),
         owner="octo-org",
         repo="demo-app",
         number=7,
@@ -1573,9 +1574,24 @@ def test_only_the_forgejo_provider_reads_the_fixed_threads_record() -> None:
 
     src = pathlib.Path(mira.__file__).parent
     users = sorted(
-        str(p.relative_to(src))
+        p.relative_to(src).as_posix()
         for p in src.rglob("*.py")
         if "forgejo_fixed_threads" in p.read_text(encoding="utf-8")
         and p.name != "forgejo_fixed_threads.py"
     )
     assert users == ["providers/forgejo.py"]
+
+
+@pytest.mark.asyncio
+async def test_forgejo_bot_comment_without_an_id_still_blocks(_app_db: Any) -> None:
+    comment = _fj_comment(11)
+    comment["id"] = None
+    provider = _threads_forgejo_provider([comment])
+    checked, resolved = await _verify(provider, fixed=["no-id:500:0"])
+    assert (checked, resolved) == (1, 0)  # called fixed, but there is no id to record
+
+    api = _MockForgejoMergeApi()
+    outcome = await _forgejo_merge(api, provider=provider)
+    assert outcome.reason == "1 unresolved bot review thread(s)"
+    assert api.approved_payloads == []
+    assert api.merge_payloads == []
