@@ -39,29 +39,34 @@ class MergePolicy(BaseModel):
         return cleaned
 
 
-def _key(owner: str, repo: str) -> str:
-    return f"fork.merge_policy:{owner.lower()}/{repo.lower()}"
+def _key(owner: str, repo: str, platform: str = "github") -> str:
+    # GitHub keeps the original key, so policies saved before Forgejo support still
+    # apply. Other forges get their own prefix, so same-named repos never share one.
+    # The forge goes before the colon: a GitHub key always has the colon right after
+    # "fork.merge_policy", so no owner path (even "forgejo:x") can reach another forge's.
+    prefix = "fork.merge_policy" if platform == "github" else f"fork.merge_policy.{platform}"
+    return f"{prefix}:{owner.lower()}/{repo.lower()}"
 
 
-def load_policy(owner: str, repo: str) -> MergePolicy:
+def load_policy(owner: str, repo: str, platform: str = "github") -> MergePolicy:
     from mira.dashboard.api import _app_db
 
     if _app_db is None:
         return MergePolicy()
     try:
-        raw = _app_db.get_setting(_key(owner, repo))
+        raw = _app_db.get_setting(_key(owner, repo, platform))
         return MergePolicy.model_validate(json.loads(raw)) if raw else MergePolicy()
     except Exception as exc:
         logger.warning("Ignoring unreadable merge policy for %s/%s: %s", owner, repo, exc)
         return MergePolicy()
 
 
-def save_policy(owner: str, repo: str, policy: MergePolicy) -> None:
+def save_policy(owner: str, repo: str, policy: MergePolicy, platform: str = "github") -> None:
     from mira.dashboard.api import _app_db
 
     if _app_db is None:
         raise RuntimeError("dashboard database is not available")
-    _app_db.set_setting(_key(owner, repo), policy.model_dump_json())
+    _app_db.set_setting(_key(owner, repo, platform), policy.model_dump_json())
 
 
 def renamed_policy_key(owner: str, old: str, new: str) -> tuple[str, str]:

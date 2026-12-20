@@ -29,6 +29,10 @@ class AutoMergeConfig(BaseModel):
     allow_suggestions: bool = False
     allow_forks: bool = False
     require_ci_success: bool = True
+    # Forges auto-merge may act on. Forgejo is opt-in, so a GitHub setup is unchanged.
+    platforms: list[Literal["github", "forgejo"]] = Field(default=["github"])
+    # Entries without a prefix are GitHub-only; write "forgejo:owner/repo" for Forgejo.
+    # allowed_authors works the same way ("forgejo:login").
     repos: list[str] = Field(default_factory=list)
     # When CI is still running after the review, keep re-checking for this long.
     ci_wait_minutes: int = Field(default=30, ge=0, le=240)
@@ -39,6 +43,9 @@ class AutoMergeConfig(BaseModel):
     exclude_paths: list[str] = Field(
         default_factory=lambda: [
             ".github/workflows/**",
+            # Forgejo Actions reads its workflows from these.
+            ".forgejo/workflows/**",
+            ".gitea/workflows/**",
             ".mira.yaml",
             ".mira.yml",
             "**/migrations/**",

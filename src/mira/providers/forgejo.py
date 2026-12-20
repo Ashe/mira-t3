@@ -117,6 +117,10 @@ class ForgejoProvider(BaseProvider):
                 next_url = _next_link(resp.headers.get("link", ""))
         return out
 
+    async def _resolve_token(self) -> str:
+        """The API token; auto-merge calls the REST API with it directly."""
+        return self._token
+
     async def _self_username(self) -> str:
         """The token user's own username — who comments are actually posted as."""
         if self._username is None:

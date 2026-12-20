@@ -275,16 +275,41 @@ def set_t3code_settings(body: T3CodeSettingsUpdate, request: Request) -> dict:
     return {"ok": True}
 
 
+_POLICY_PLATFORMS = ("github", "forgejo")
+
+
+def _policy_platform(owner: str, repo: str, platform: str | None = None) -> str:
+    """The forge whose merge policy to read or write for owner/repo.
+
+    ``platform`` (the ``?platform=`` query) picks one explicitly; it must be a forge
+    auto-merge supports and, when the repo is registered, one it is registered on.
+    Without it, pick the way the rest of the dashboard does (GitHub first when the
+    name exists on several forges).
+    """
+    records = _api._app_db.get_repo_any_platform(owner, repo) if _api._app_db else []
+    if platform is not None:
+        if platform not in _POLICY_PLATFORMS:
+            raise HTTPException(status_code=400, detail=f"unsupported platform {platform!r}")
+        if records and platform not in {r.platform for r in records}:
+            raise HTTPException(
+                status_code=404, detail=f"{owner}/{repo} is not registered on {platform}"
+            )
+        return platform
+    return _api._pick_platform_record(records).platform if records else "github"
+
+
 @router.get("/api/repos/{owner:path}/{repo}/merge-policy")
-def get_merge_policy(owner: str, repo: str) -> dict:
+def get_merge_policy(owner: str, repo: str, platform: str | None = None) -> dict:
     """The per-repo auto-merge method and the logins whose commits are never squashed."""
     from mira.fork.merge_policy import load_policy
 
-    return load_policy(owner, repo).model_dump()
+    return load_policy(owner, repo, _policy_platform(owner, repo, platform)).model_dump()
 
 
 @router.put("/api/repos/{owner:path}/{repo}/merge-policy")
-def set_merge_policy(owner: str, repo: str, body: dict, request: Request) -> dict:
+def set_merge_policy(
+    owner: str, repo: str, body: dict, request: Request, platform: str | None = None
+) -> dict:
     """Store the per-repo merge policy; used by the next auto-merge, no restart needed."""
     _require_admin(request)
     from pydantic import ValidationError
@@ -295,5 +320,5 @@ def set_merge_policy(owner: str, repo: str, body: dict, request: Request) -> dic
         policy = MergePolicy.model_validate(body)
     except ValidationError as exc:
         raise HTTPException(status_code=400, detail=exc.errors()[0]["msg"]) from exc
-    save_policy(owner, repo, policy)
+    save_policy(owner, repo, policy, _policy_platform(owner, repo, platform))
     return policy.model_dump()

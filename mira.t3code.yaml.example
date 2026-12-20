@@ -157,11 +157,23 @@ index:
 
 # Deployment-only safe auto-approve & auto-merge (disabled by default).
 # Requires explicit opt-in and a 5/5 clean, complete review with green CI.
+# Works on GitHub and Forgejo (incl. Codeberg). Forgejo is opt-in through `platforms`,
+# and its repos and authors take a "forgejo:" prefix (entries without one are GitHub-only).
+# On GitHub, CI is check runs and commit statuses; on Forgejo it is commit statuses
+# (Mira's own "Mira" status is ignored), and Mira waits until CI reports at least one,
+# so repositories without CI need require_ci_success: false. That setting is
+# deployment-wide: it disables CI enforcement for ALL enabled repositories on both
+# GitHub and Forgejo, so in a mixed setup prefer adding CI to the Forgejo repos.
+# On Forgejo, Mira's token account approves and merges, so it needs write access to
+# the repo and must be allowed to merge into the base branch. Forgejo does not let a
+# PR's author approve it, so PRs opened by that account are approved by no one.
 # auto_merge:
 #   enabled: false
+#   platforms: [github]  # add forgejo to auto-merge there too
 #   repos:
-#     - owner/repo
-#   allowed_authors: []  # optional GitHub login allowlist (empty = any non-fork author)
+#     - owner/repo             # GitHub
+#     - forgejo:owner/repo     # Forgejo
+#   allowed_authors: []  # optional login allowlist, "forgejo:login" on Forgejo (empty = any non-fork author)
 #   method: merge  # merge | squash | rebase | auto (squash only after review fix rounds)
 #   approve: true
 #   approve_message: "Auto-approved by [Mira](https://miracode.ai/) ({model}, confidence {score}/5, 0 issues found)."
@@ -174,6 +186,8 @@ index:
 #   allow_forks: false
 #   exclude_paths:
 #     - ".github/workflows/**"
+#     - ".forgejo/workflows/**"
+#     - ".gitea/workflows/**"
 #     - ".mira.yaml"
 #     - ".mira.yml"
 #     - "**/migrations/**"

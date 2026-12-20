@@ -12,9 +12,9 @@
 - A warning in the dashboard when a newer version of a pinned model ships.
 - On startup, T3 threads left behind by a crash are cleaned up.
 
-**Auto-merge**
+**Auto-merge** (GitHub and Forgejo)
 - Approves and merges a PR once the review score passes, after checking head SHA, labels, excluded paths, human change requests and unresolved threads.
-- Waits for running CI instead of skipping, and keeps those waits across restarts.
+- Waits for running CI instead of skipping, and on GitHub keeps those waits across restarts.
 - `method: auto` squashes only when the PR needed review fix rounds, otherwise merges.
 - Per-repo merge policy in the dashboard, including a list of users whose commits are never squashed (for projects that grade per-author commit history).
 

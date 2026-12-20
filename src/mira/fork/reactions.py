@@ -189,7 +189,7 @@ async def maybe_run_auto_merge(
         if is_current():
             del _ci_generation[key]
 
-    if config.auto_merge.enabled is not True or platform != "github":
+    if config.auto_merge.enabled is not True or platform not in ("github", "forgejo"):
         release()
         return
 
