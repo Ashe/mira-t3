@@ -40,10 +40,12 @@ class MergePolicy(BaseModel):
 
 
 def _key(owner: str, repo: str, platform: str = "github") -> str:
-    # GitHub keeps the original unscoped key, so policies saved before Forgejo support
-    # still apply; other forges get their own, so same-named repos never share one.
-    scope = "" if platform == "github" else f"{platform}:"
-    return f"fork.merge_policy:{scope}{owner.lower()}/{repo.lower()}"
+    # GitHub keeps the original key, so policies saved before Forgejo support still
+    # apply. Other forges get their own prefix, so same-named repos never share one.
+    # The forge goes before the colon: a GitHub key always has the colon right after
+    # "fork.merge_policy", so no owner path (even "forgejo:x") can reach another forge's.
+    prefix = "fork.merge_policy" if platform == "github" else f"fork.merge_policy.{platform}"
+    return f"{prefix}:{owner.lower()}/{repo.lower()}"
 
 
 def load_policy(owner: str, repo: str, platform: str = "github") -> MergePolicy:

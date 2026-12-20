@@ -1266,6 +1266,10 @@ def test_merge_policies_are_scoped_per_forge(
     save_policy("octo-org", "demo-app", MergePolicy(method="rebase"), "forgejo")
     assert load_policy("octo-org", "demo-app").method == "squash"
     assert load_policy("octo-org", "demo-app", "forgejo").method == "rebase"
+    # A GitHub owner path that spells out a forge never reaches that forge's policy.
+    assert load_policy("forgejo:octo-org", "demo-app").method == "inherit"
+    save_policy("forgejo:octo-org", "demo-app", MergePolicy(method="merge"))
+    assert load_policy("octo-org", "demo-app", "forgejo").method == "rebase"
 
     # The dashboard edits the policy of the forge the repo is registered on.
     db.register_repo("fj-org", "only-here", platform="forgejo")
