@@ -189,8 +189,11 @@ async def _check_ci_status(
     owner: str,
     repo: str,
     head_sha: str,
+    bot_logins: frozenset[str] = frozenset(),
 ) -> tuple[bool, str, bool]:
     """Verify no external GitHub Check Runs or Commit Statuses are failing or pending.
+
+    ``bot_logins`` is unused here; it keeps the signature shared with the Forgejo check.
 
     Returns ``(ok, reason, pending)``; ``pending`` means CI is still running, not failing.
     """
@@ -240,11 +243,13 @@ async def _check_forgejo_ci_status(
     owner: str,
     repo: str,
     head_sha: str,
+    bot_logins: frozenset[str] = frozenset(),
 ) -> tuple[bool, str, bool]:
     """Verify no external Forgejo commit status is failing or pending.
 
     Forgejo has no check runs: CI (Forgejo Actions included) reports commit statuses,
-    and so does Mira itself under the ``Mira`` context, which is skipped.
+    and so does Mira itself under the ``Mira`` context. That status is skipped only when
+    one of ``bot_logins`` created it: anyone else's ``Mira`` status counts as CI.
     Returns ``(ok, reason, pending)`` like :func:`_check_ci_status`.
     """
     contexts, err = await _fetch_paginated(
@@ -260,7 +265,8 @@ async def _check_forgejo_ci_status(
     seen_ci = False
     for ctx in contexts:
         name = str(ctx.get("context") or "")
-        if name == CHECK_RUN_NAME:
+        creator = _login(ctx.get("creator")).removesuffix("[bot]").lower()
+        if name == CHECK_RUN_NAME and creator and creator in bot_logins:
             continue
         seen_ci = True
         # Each status carries its state as "status" (the combined object uses "state").
@@ -654,7 +660,15 @@ async def maybe_auto_merge(
                 )
 
         if cfg.require_ci_success:
-            ci_ok, ci_reason, ci_pending = await forge.check_ci(client, owner, repo, expected_sha)
+            # Who Mira posts as: the configured bot name and the token's own account.
+            bot_logins = {bot_name.removesuffix("[bot]").lower()}
+            self_username = getattr(provider, "_self_username", None)
+            if callable(self_username):
+                bot_logins.add(str(await self_username() or "").lower())
+            bot_logins.discard("")
+            ci_ok, ci_reason, ci_pending = await forge.check_ci(
+                client, owner, repo, expected_sha, frozenset(bot_logins)
+            )
             if not ci_ok:
                 logger.info("Auto-merge skipped for %s: %s", pr_url, ci_reason)
                 return AutoMergeOutcome(eligible=False, reason=ci_reason, ci_pending=ci_pending)

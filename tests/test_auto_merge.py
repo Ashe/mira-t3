@@ -706,6 +706,8 @@ def test_merge_policy_validates_usernames() -> None:
 
 _FJ_API = "https://forge.example.test/api/v1"
 _FJ_REPO = "/api/v1/repos/octo-org/demo-app"
+# Mira's own commit statuses are created by the bot account (bot_name "mira" in these tests).
+_MIRA_BOT = {"login": "mira", "username": "mira"}
 
 
 def _fj_cfg(**kwargs: Any) -> AutoMergeConfig:
@@ -763,7 +765,7 @@ class _MockForgejoMergeApi:
             if statuses is not None
             else [
                 # Mira's own status: still pending while the review finishes, never blocks.
-                {"context": "Mira", "status": "pending"},
+                {"context": "Mira", "status": "pending", "creator": _MIRA_BOT},
                 {"context": "ci/build", "status": "success"},
             ]
         )
@@ -973,7 +975,7 @@ async def test_forgejo_failed_mira_status_is_not_counted_as_ci() -> None:
     # Mira's own status describes the review, which the eligibility checks already judged.
     api = _MockForgejoMergeApi(
         statuses=[
-            {"context": "Mira", "status": "failure"},
+            {"context": "Mira", "status": "failure", "creator": _MIRA_BOT},
             {"context": "ci/build", "status": "success"},
         ]
     )
@@ -982,7 +984,48 @@ async def test_forgejo_failed_mira_status_is_not_counted_as_ci() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("statuses", [[], [{"context": "Mira", "status": "success"}]])
+@pytest.mark.parametrize(
+    ("mira_status", "fragment"),
+    [
+        # Someone else's status named "Mira" is CI like any other.
+        ({"status": "failure", "creator": {"login": "octo-dev"}}, "commit status 'Mira'"),
+        ({"status": "failure"}, "commit status 'Mira'"),  # no creator: not provably Mira's
+        ({"status": "pending", "creator": {"login": "octo-dev"}}, "commit status 'Mira'"),
+    ],
+)
+async def test_forgejo_mira_status_from_another_account_counts_as_ci(
+    mira_status: dict[str, Any], fragment: str
+) -> None:
+    api = _MockForgejoMergeApi(
+        statuses=[{"context": "Mira", **mira_status}, {"context": "ci/build", "status": "success"}]
+    )
+    outcome = await _forgejo_merge(api)
+    assert outcome.eligible is False
+    assert fragment in outcome.reason
+    assert api.merge_payloads == []
+
+
+@pytest.mark.asyncio
+async def test_forgejo_mira_status_from_the_token_account_is_skipped() -> None:
+    # The token's own account may differ from the configured bot name.
+    class _Provider(_DummyForgejoProvider):
+        async def _self_username(self) -> str:
+            return "mira-token"
+
+    api = _MockForgejoMergeApi(
+        statuses=[
+            {"context": "Mira", "status": "failure", "creator": {"login": "mira-token"}},
+            {"context": "ci/build", "status": "success"},
+        ]
+    )
+    outcome = await _forgejo_merge(api, provider=_Provider())
+    assert outcome.merged is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "statuses", [[], [{"context": "Mira", "status": "success", "creator": _MIRA_BOT}]]
+)
 async def test_forgejo_waits_until_ci_reports_a_status(statuses: list[dict[str, Any]]) -> None:
     # Mira can finish before CI posts its first status: that is not a pass.
     api = _MockForgejoMergeApi(statuses=statuses)
@@ -1277,3 +1320,41 @@ def test_merge_policies_are_scoped_per_forge(
     db.register_repo("octo-org", "demo-app", platform="forgejo")
     db.register_repo("octo-org", "demo-app", platform="github")
     assert _policy_platform("octo-org", "demo-app") == "github"
+    # An explicit platform reaches the Forgejo policy of a name that exists on both.
+    assert _policy_platform("octo-org", "demo-app", "forgejo") == "forgejo"
+
+
+def test_merge_policy_routes_take_an_explicit_platform(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from mira.dashboard import api
+    from mira.dashboard.db import AppDatabase
+    from mira.fork import dashboard_routes
+    from mira.fork.merge_policy import load_policy
+
+    db = AppDatabase(url=str(tmp_path / "app.db"), admin_password="admin")
+    monkeypatch.setattr(api, "_app_db", db)
+    monkeypatch.setattr(dashboard_routes, "_require_admin", lambda _request: None)
+    db.register_repo("octo-org", "demo-app", platform="github")
+    db.register_repo("octo-org", "demo-app", platform="forgejo")
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+    url = "/api/repos/octo-org/demo-app/merge-policy"
+
+    put = client.put(f"{url}?platform=forgejo", json={"method": "rebase"})
+    assert put.status_code == 200
+    assert load_policy("octo-org", "demo-app", "forgejo").method == "rebase"
+    assert load_policy("octo-org", "demo-app").method == "inherit"
+    assert client.get(f"{url}?platform=forgejo").json()["method"] == "rebase"
+    assert client.get(url).json()["method"] == "inherit"  # GitHub, as before
+
+    assert client.get(f"{url}?platform=gitlab").status_code == 400
+    github_only = "/api/repos/octo-org/github-only/merge-policy"
+    db.register_repo("octo-org", "github-only", platform="github")
+    assert (
+        client.put(f"{github_only}?platform=forgejo", json={"method": "merge"}).status_code == 404
+    )
