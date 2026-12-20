@@ -1037,6 +1037,26 @@ async def test_forgejo_mira_status_from_the_token_account_is_skipped() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("creator", "merged"),
+    [
+        ({"login": "ci-bot"}, True),  # provably another account's: real CI
+        (None, False),  # no creator: could be Mira's own, so CI is still awaited
+    ],
+)
+async def test_forgejo_mira_named_success_counts_only_when_attributed(
+    creator: dict[str, str] | None, merged: bool
+) -> None:
+    status: dict[str, Any] = {"context": "Mira", "status": "success"}
+    if creator:
+        status["creator"] = creator
+    api = _MockForgejoMergeApi(statuses=[status])
+    outcome = await _forgejo_merge(api)
+    assert outcome.merged is merged
+    assert outcome.ci_pending is not merged
+
+
+@pytest.mark.asyncio
 async def test_forgejo_unknown_token_account_exempts_no_mira_status() -> None:
     # If the /user lookup fails, no account is trusted: a failing Mira status blocks.
     class _Provider(_DummyForgejoProvider):
@@ -1053,7 +1073,7 @@ async def test_forgejo_unknown_token_account_exempts_no_mira_status() -> None:
     assert "commit status 'Mira'" in outcome.reason
     assert api.merge_payloads == []
 
-    # Nor does Mira's own success stand in for CI that never ran.
+    # Nor does a success it can't attribute stand in for CI that never ran.
     api = _MockForgejoMergeApi(
         statuses=[{"context": "Mira", "status": "success", "creator": _MIRA_BOT}]
     )
