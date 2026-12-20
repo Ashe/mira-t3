@@ -1021,6 +1021,17 @@ async def test_forgejo_mira_status_from_the_token_account_is_skipped() -> None:
     outcome = await _forgejo_merge(api, provider=_Provider())
     assert outcome.merged is True
 
+    # Once the token's account is known, the configured bot name earns no exemption.
+    api = _MockForgejoMergeApi(
+        statuses=[
+            {"context": "Mira", "status": "failure", "creator": _MIRA_BOT},
+            {"context": "ci/build", "status": "success"},
+        ]
+    )
+    outcome = await _forgejo_merge(api, provider=_Provider())
+    assert "commit status 'Mira'" in outcome.reason
+    assert api.merge_payloads == []
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

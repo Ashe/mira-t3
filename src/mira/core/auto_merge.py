@@ -660,14 +660,15 @@ async def maybe_auto_merge(
                 )
 
         if cfg.require_ci_success:
-            # Who Mira posts as: the configured bot name and the token's own account.
-            bot_logins = {bot_name.removesuffix("[bot]").lower()}
+            # Mira posts its status with the token, so trust only the token's own account;
+            # the configured bot name stands in only when that account is unknown.
             self_username = getattr(provider, "_self_username", None)
-            if callable(self_username):
-                bot_logins.add(str(await self_username() or "").lower())
-            bot_logins.discard("")
+            token_login = (
+                str(await self_username() or "").lower() if callable(self_username) else ""
+            )
+            bot_logins = frozenset({token_login or bot_name.removesuffix("[bot]").lower()})
             ci_ok, ci_reason, ci_pending = await forge.check_ci(
-                client, owner, repo, expected_sha, frozenset(bot_logins)
+                client, owner, repo, expected_sha, bot_logins
             )
             if not ci_ok:
                 logger.info("Auto-merge skipped for %s: %s", pr_url, ci_reason)
