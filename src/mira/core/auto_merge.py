@@ -103,17 +103,40 @@ async def _fetch_paginated(
     return None, "pagination limit exceeded"
 
 
+def _for_platform(entries: list[str], platform: str) -> set[str]:
+    """The lowercased allowlist entries that apply on ``platform``.
+
+    ``forgejo:owner/repo`` (or ``github:...``) applies only on that forge. An entry with
+    no prefix is GitHub-only, as it was before Forgejo support, so a list written for
+    GitHub never authorizes a same-named repo or account on another forge.
+    """
+    out: set[str] = set()
+    for raw in entries:
+        entry = raw.strip().lower()
+        scope, sep, rest = entry.partition(":")
+        if sep:
+            if scope == platform and rest.strip():
+                out.add(rest.strip())
+        elif entry and platform == "github":
+            out.add(entry)
+    return out
+
+
 def check_review_eligibility(
     cfg: AutoMergeConfig,
     repo_full: str,
     result: ReviewResult,
+    platform: str = "github",
 ) -> tuple[bool, str]:
     """Deterministic pre-flight checks against the review result alone."""
     if not cfg.enabled:
         return False, "auto_merge disabled"
 
+    if platform not in cfg.platforms:
+        return False, f"platform {platform} not in auto_merge.platforms"
+
     if cfg.repos:
-        allowed_repos = {r.strip().lower() for r in cfg.repos if r.strip()}
+        allowed_repos = _for_platform(cfg.repos, platform)
         if repo_full.lower() not in allowed_repos:
             return False, f"repo {repo_full} not in auto_merge.repos allowlist"
 
@@ -234,10 +257,12 @@ async def _check_forgejo_ci_status(
         return False, f"could not query commit status ({err})", False
     # A failure anywhere wins over a still-running job, so it ends any CI wait at once.
     pending_reason = ""
+    seen_ci = False
     for ctx in contexts:
         name = str(ctx.get("context") or "")
         if name == CHECK_RUN_NAME:
             continue
+        seen_ci = True
         # Each status carries its state as "status" (the combined object uses "state").
         ctx_state = str(ctx.get("status") or ctx.get("state") or "")
         if ctx_state == "pending":
@@ -247,6 +272,10 @@ async def _check_forgejo_ci_status(
 
     if pending_reason:
         return False, pending_reason, True
+    if not seen_ci:
+        # CI may not have posted its first status yet: wait rather than merge untested.
+        # A repo with no CI at all needs require_ci_success: false.
+        return False, "no CI status reported yet", True
     return True, "ci ok", False
 
 
@@ -264,13 +293,15 @@ async def _first_bot_reviewed_commit(
         client, f"/repos/{owner}/{repo}/pulls/{number}/reviews", params=page
     )
     bot_norm = bot_login.removesuffix("[bot]").lower()
-    # Oldest first. Forgejo also lists review requests as REQUEST_REVIEW entries: not reviews.
+    # Oldest first. Forgejo also lists review requests as REQUEST_REVIEW entries, which are
+    # not reviews, and keeps dismissed reviews in the list, flagged "dismissed".
     ordered = sorted(reviews or [], key=lambda rev: int(rev.get("id") or 0))
     return next(
         (
             str(rev.get("commit_id"))
             for rev in ordered
             if rev.get("commit_id")
+            and not rev.get("dismissed")
             and str(rev.get("state") or "").upper() != "REQUEST_REVIEW"
             and _login(rev.get("user")).removesuffix("[bot]").lower() == bot_norm
         ),
@@ -387,7 +418,9 @@ async def _has_human_changes_requested(
         return True  # fail closed
     latest_by_user: dict[str, str] = {}
     bot_norm = bot_login.removesuffix("[bot]").lower()
-    for rev in reviews:
+    # Oldest first, so each reviewer's newest decisive review wins whatever order the
+    # forge lists them in (GitHub already lists them oldest first).
+    for rev in sorted(reviews, key=lambda r: int(r.get("id") or 0)):
         login = _login(rev.get("user")).removesuffix("[bot]").lower()
         if not login or login == bot_norm:
             continue
@@ -501,7 +534,7 @@ async def maybe_auto_merge(
             eligible=False, reason=f"auto_merge only supports github and forgejo (got {platform})"
         )
 
-    ok, reason = check_review_eligibility(cfg, repo_full, result)
+    ok, reason = check_review_eligibility(cfg, repo_full, result, platform)
     if not ok:
         if cfg.enabled:
             logger.info("Auto-merge skipped for %s: %s", pr_url, reason)
@@ -551,7 +584,7 @@ async def maybe_auto_merge(
 
         author = str((pr.get("user") or {}).get("login") or "")
         if cfg.allowed_authors:
-            allowed = {a.strip().lower() for a in cfg.allowed_authors if a.strip()}
+            allowed = _for_platform(cfg.allowed_authors, platform)
             if author.lower() not in allowed:
                 msg = f"author {author!r} not in auto_merge.allowed_authors"
                 logger.info("Auto-merge skipped for %s: %s", pr_url, msg)
@@ -684,9 +717,14 @@ async def maybe_auto_merge(
                 logger.info("Auto-approved %s at %s", pr_url, expected_sha[:8])
             else:
                 msg = f"auto-approve failed (HTTP {approve_resp.status_code}): {approve_resp.text[:200]}"
-                if forge.label == "Forgejo" and approve_resp.status_code == 422:
-                    # Forgejo will not let a PR's author approve it (or approve a stale commit).
-                    msg += f" (Forgejo refuses approvals from the PR author; author is {author!r})"
+                # Forgejo will not let a PR's author approve it; other 422s keep their own text.
+                if (
+                    forge.label == "Forgejo"
+                    and approve_resp.status_code == 422
+                    and author.removesuffix("[bot]").lower()
+                    == bot_name.removesuffix("[bot]").lower()
+                ):
+                    msg += f" (Forgejo refuses approvals from the PR author, {author!r})"
                 logger.warning("Auto-approve failed for %s: %s", pr_url, msg)
                 return AutoMergeOutcome(eligible=True, approved=False, merged=False, reason=msg)
 
