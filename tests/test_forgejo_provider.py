@@ -651,7 +651,7 @@ class TestReviewThreads:
     ):
         from mira.fork import forgejo_fixed_threads
 
-        key = forgejo_fixed_threads._key("forge.example.invalid", "example", "app", 7, "11")
+        key = forgejo_fixed_threads._key("forge.example.invalid:443", "example", "app", 7, "11")
         app_db.set_setting(key, stored)
 
         with caplog.at_level("WARNING"):
@@ -701,17 +701,94 @@ class TestReviewThreads:
     @pytest.mark.parametrize(
         ("api_url", "instance"),
         [
-            ("https://forge.example.invalid/api/v1", "forge.example.invalid"),
-            ("http://Forge.Example.Invalid:443/api/v1/", "forge.example.invalid:443"),
-            ("https://forge.example.invalid:443/api/v1", "forge.example.invalid"),
+            ("https://forge.example.invalid/api/v1", "forge.example.invalid:443"),
+            ("https://forge.example.invalid:443/api/v1/", "forge.example.invalid:443"),
+            ("http://Forge.Example.Invalid/api/v1", "forge.example.invalid:80"),
+            ("HTTP://forge.example.invalid:443/api/v1", "forge.example.invalid:443"),
             ("https://forge.example.invalid:3000/git/api/v1", "forge.example.invalid:3000/git"),
-            ("https://codeberg.org/api/v1", "codeberg.org"),
+            # Only the host is lowercased: the path is case-sensitive.
+            ("https://FORGE.example.invalid/Git/api/v1", "forge.example.invalid:443/Git"),
+            # IPv6 keeps its brackets, so the port can't run into the address.
+            ("https://[2001:DB8::1]:3000/api/v1", "[2001:db8::1]:3000"),
+            ("https://[2001:db8::1:3000]/api/v1", "[2001:db8::1:3000]:443"),
+            ("https://codeberg.org/api/v1", "codeberg.org:443"),
         ],
     )
     def test_instance_id_keeps_host_port_and_subpath(self, api_url, instance):
         from mira.fork import forgejo_fixed_threads
 
         assert forgejo_fixed_threads.instance_id(api_url) == instance
+
+    @pytest.mark.parametrize(
+        ("one", "other"),
+        [
+            (
+                "https://forge.example.invalid/Git/api/v1",
+                "https://forge.example.invalid/git/api/v1",
+            ),
+            ("https://[2001:db8::1]:3000/api/v1", "https://[2001:db8::1:3000]/api/v1"),
+            ("https://forge.example.invalid/api/v1", "https://forge.example.invalid:3000/api/v1"),
+        ],
+    )
+    def test_distinct_instances_never_share_a_key(self, one, other):
+        from mira.fork import forgejo_fixed_threads as fft
+
+        keys = {fft._key(fft.instance_id(url), "example", "app", 7, "11") for url in (one, other)}
+        assert len(keys) == 2
+
+    @pytest.mark.parametrize(
+        "api_url",
+        [
+            "https://user:s3cret-token@/api/v1",  # no host
+            "https://user:s3cret-token@forge.example.invalid:99999/api/v1",  # bad port
+            "https://user:s3cret-token@[::1/api/v1",  # broken IPv6
+            "ftp://user:s3cret-token@forge.example.invalid/api/v1",  # no known port
+        ],
+    )
+    async def test_malformed_api_url_is_never_logged(self, app_db, forge, caplog, api_url):
+        from mira.fork import forgejo_fixed_threads
+
+        with pytest.raises(ValueError) as raised:
+            forgejo_fixed_threads.instance_id(api_url)
+        assert "s3cret" not in str(raised.value)
+
+        provider = self._provider()
+        provider._api = api_url
+        with caplog.at_level("DEBUG"):
+            assert await provider.resolve_threads(_threads_pr(), ["11"]) == 0
+        assert "s3cret" not in caplog.text
+        assert "cannot tell the Forgejo instance" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (11, "11"),
+            ("11", "11"),
+            ("0011", "11"),
+            (2**63 - 1, str(2**63 - 1)),
+            (2**63, None),
+            ("9" * 20, None),
+            ("9" * 5000, None),  # past int()'s digit limit: rejected, never raised
+            ("0" * 5000, None),
+            ("１２", None),  # non-ASCII digits
+            ("1e3", None),
+            (1.0, None),
+        ],
+    )
+    def test_comment_id_validation_fails_closed(self, value, expected):
+        from mira.fork import forgejo_fixed_threads
+
+        assert forgejo_fixed_threads.valid_comment_id(value) == expected
+
+    async def test_oversized_comment_id_blocks_instead_of_raising(self, app_db, forge):
+        forge[2] = ("mira", [_review_comment(1, position=7) | {"id": "9" * 5000}])
+
+        provider = self._provider()
+        unresolved = await provider.get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert [t.thread_id.startswith("no-id:") for t in unresolved] == [False, True]
+        assert await provider.resolve_threads(_threads_pr(), ["9" * 5000, "11"]) == 1
+        unresolved = await provider.get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert [t.thread_id.startswith("no-id:") for t in unresolved] == [True]
 
     def test_concurrent_writers_keep_every_fix(self, app_db, tmp_path, monkeypatch):
         """Writers on separate connections to one database never drop each other's ids."""

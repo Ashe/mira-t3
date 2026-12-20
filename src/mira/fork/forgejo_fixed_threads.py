@@ -31,38 +31,54 @@ def _db() -> Any:
     return _app_db
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+# Forgejo ids are int64; anything longer is not an id (and int() could refuse it).
+_MAX_ID = 2**63 - 1
+
+
 def instance_id(api_url: str) -> str:
     """A Forgejo instance's identity from its API URL: host, port and any subpath.
 
-    ``https://Forge.Example/git/api/v1/`` becomes ``forge.example/git``. The scheme
-    and a default port are dropped, since they don't change which instance it is.
+    ``https://Forge.Example/Git/api/v1/`` becomes ``forge.example:443/Git``. Only
+    the host is lowercased; the path keeps its case. An IPv6 host stays in
+    brackets and the port is always written, so host and port never run together.
+    The scheme is dropped, since the host and port already name the instance.
     """
-    url = urlsplit(api_url.strip())
-    host = (url.hostname or "").lower()
-    if not host:
-        raise ValueError(f"cannot tell the Forgejo instance from {api_url!r}")
-    port = url.port
-    if port and (url.scheme, port) not in {("http", 80), ("https", 443)}:
-        host = f"{host}:{port}"
+    # The URL may carry credentials, so no error or log line ever includes it.
+    error = ValueError("cannot tell the Forgejo instance from the configured API URL")
+    try:
+        url = urlsplit(api_url.strip())
+        host = (url.hostname or "").lower()
+        port = url.port or _DEFAULT_PORTS.get(url.scheme.lower())
+    except ValueError:
+        raise error from None
+    if not host or not port:
+        raise error
+    if ":" in host:
+        host = f"[{host}]"
     path = url.path.rstrip("/").removesuffix("/api/v1").rstrip("/")
-    return host + path
+    return f"{host}:{port}{path}"
 
 
 def valid_comment_id(value: object) -> str | None:
-    """The id as a string if it is a positive integer id, else None."""
+    """The id as a canonical string if it is a positive int64 id, else None."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, int):
-        return str(value) if value > 0 else None
-    if isinstance(value, str) and value.isascii() and value.isdigit() and int(value) > 0:
-        return str(int(value))
+    if isinstance(value, str):
+        digits = value.lstrip("0")
+        if not (value.isascii() and value.isdigit() and 0 < len(digits) <= 19):
+            return None
+        value = int(digits)  # at most 19 digits: always converts
+    if isinstance(value, int) and 0 < value <= _MAX_ID:
+        return str(value)
     return None
 
 
 def _key(instance: str, owner: str, repo: str, number: int, comment_id: str) -> str:
+    # The instance is used as instance_id() returns it: its path is case-sensitive.
     # Each part is quoted with nothing kept safe, so no value can contain the
     # separators and two different threads can never share a key.
-    parts = (instance.lower(), owner.lower(), repo.lower())
+    parts = (instance, owner.lower(), repo.lower())
     instance_q, owner_q, repo_q = (quote(p, safe="") for p in parts)
     return f"{SETTING_PREFIX}:{instance_q}/{owner_q}/{repo_q}#{int(number)}:{comment_id}"
 
