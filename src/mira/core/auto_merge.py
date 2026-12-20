@@ -582,7 +582,7 @@ async def maybe_auto_merge(
             logger.info("Auto-merge skipped for %s: %s", pr_url, msg)
             return AutoMergeOutcome(eligible=False, reason=msg)
 
-        author = str((pr.get("user") or {}).get("login") or "")
+        author = _login(pr.get("user"))
         if cfg.allowed_authors:
             allowed = _for_platform(cfg.allowed_authors, platform)
             if author.lower() not in allowed:
@@ -668,7 +668,7 @@ async def maybe_auto_merge(
         merged = False
         from mira.fork.merge_policy import load_policy
 
-        policy = load_policy(owner, repo)
+        policy = load_policy(owner, repo, platform)
         method = cfg.method if policy.method == "inherit" else policy.method
         if method == "auto":
             base_sha = str((pr.get("base") or {}).get("sha") or "")

@@ -1223,3 +1223,53 @@ async def test_unsupported_platform_is_skipped() -> None:
     )
     assert outcome.eligible is False
     assert "github and forgejo" in outcome.reason
+
+
+@pytest.mark.asyncio
+async def test_forgejo_author_may_come_as_username_only() -> None:
+    api = _MockForgejoMergeApi(pr_overrides={"user": {"username": "octo-dev"}})
+    outcome = await _forgejo_merge(api, _fj_cfg(allowed_authors=["forgejo:octo-dev"]))
+    assert outcome.merged is True
+
+
+@pytest.mark.asyncio
+async def test_forgejo_reads_the_forgejo_merge_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mira.fork import merge_policy
+
+    seen: list[tuple[str, ...]] = []
+
+    def fake_load(*args: str) -> Any:
+        seen.append(args)
+        return merge_policy.MergePolicy()
+
+    monkeypatch.setattr(merge_policy, "load_policy", fake_load)
+    await _forgejo_merge(_MockForgejoMergeApi())
+    assert seen == [("octo-org", "demo-app", "forgejo")]
+
+
+def test_merge_policies_are_scoped_per_forge(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mira.dashboard import api
+    from mira.dashboard.db import AppDatabase
+    from mira.fork.dashboard_routes import _policy_platform
+    from mira.fork.merge_policy import MergePolicy, load_policy, save_policy
+
+    db = AppDatabase(url=str(tmp_path / "app.db"), admin_password="admin")
+    monkeypatch.setattr(api, "_app_db", db)
+
+    save_policy("octo-org", "demo-app", MergePolicy(method="squash"))
+    # GitHub keeps the key it had before Forgejo support.
+    assert db.get_setting("fork.merge_policy:octo-org/demo-app") is not None
+    assert load_policy("octo-org", "demo-app", "forgejo").method == "inherit"
+
+    save_policy("octo-org", "demo-app", MergePolicy(method="rebase"), "forgejo")
+    assert load_policy("octo-org", "demo-app").method == "squash"
+    assert load_policy("octo-org", "demo-app", "forgejo").method == "rebase"
+
+    # The dashboard edits the policy of the forge the repo is registered on.
+    db.register_repo("fj-org", "only-here", platform="forgejo")
+    assert _policy_platform("fj-org", "only-here") == "forgejo"
+    db.register_repo("octo-org", "demo-app", platform="forgejo")
+    db.register_repo("octo-org", "demo-app", platform="github")
+    assert _policy_platform("octo-org", "demo-app") == "github"

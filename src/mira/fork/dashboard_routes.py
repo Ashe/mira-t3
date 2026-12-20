@@ -275,12 +275,22 @@ def set_t3code_settings(body: T3CodeSettingsUpdate, request: Request) -> dict:
     return {"ok": True}
 
 
+def _policy_platform(owner: str, repo: str) -> str:
+    """The forge whose merge policy the dashboard edits for owner/repo.
+
+    The dashboard is keyed by owner/repo alone, so pick the platform the same way the
+    rest of it does (GitHub first when the name exists on several forges).
+    """
+    records = _api._app_db.get_repo_any_platform(owner, repo) if _api._app_db else []
+    return _api._pick_platform_record(records).platform if records else "github"
+
+
 @router.get("/api/repos/{owner:path}/{repo}/merge-policy")
 def get_merge_policy(owner: str, repo: str) -> dict:
     """The per-repo auto-merge method and the logins whose commits are never squashed."""
     from mira.fork.merge_policy import load_policy
 
-    return load_policy(owner, repo).model_dump()
+    return load_policy(owner, repo, _policy_platform(owner, repo)).model_dump()
 
 
 @router.put("/api/repos/{owner:path}/{repo}/merge-policy")
@@ -295,5 +305,5 @@ def set_merge_policy(owner: str, repo: str, body: dict, request: Request) -> dic
         policy = MergePolicy.model_validate(body)
     except ValidationError as exc:
         raise HTTPException(status_code=400, detail=exc.errors()[0]["msg"]) from exc
-    save_policy(owner, repo, policy)
+    save_policy(owner, repo, policy, _policy_platform(owner, repo))
     return policy.model_dump()
