@@ -726,6 +726,9 @@ class _DummyForgejoProvider(_DummyProvider):
     async def _resolve_token(self) -> str:
         return "fj_test_token"
 
+    async def _self_username(self) -> str:
+        return "mira"  # the token's account, which posts Mira's status
+
 
 class _MockForgejoMergeApi:
     """Forgejo's REST shapes: statuses not check runs, REQUEST_CHANGES, POST merge."""
@@ -1021,7 +1024,25 @@ async def test_forgejo_mira_status_from_the_token_account_is_skipped() -> None:
     outcome = await _forgejo_merge(api, provider=_Provider())
     assert outcome.merged is True
 
-    # Once the token's account is known, the configured bot name earns no exemption.
+    # The configured bot name earns no exemption, whatever the token's account is.
+    api = _MockForgejoMergeApi(
+        statuses=[
+            {"context": "Mira", "status": "failure", "creator": _MIRA_BOT},
+            {"context": "ci/build", "status": "success"},
+        ]
+    )
+    outcome = await _forgejo_merge(api, provider=_Provider())
+    assert "commit status 'Mira'" in outcome.reason
+    assert api.merge_payloads == []
+
+
+@pytest.mark.asyncio
+async def test_forgejo_unknown_token_account_exempts_no_mira_status() -> None:
+    # If the /user lookup fails, no account is trusted: a failing Mira status blocks.
+    class _Provider(_DummyForgejoProvider):
+        async def _self_username(self) -> str:
+            return ""
+
     api = _MockForgejoMergeApi(
         statuses=[
             {"context": "Mira", "status": "failure", "creator": _MIRA_BOT},

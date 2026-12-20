@@ -660,13 +660,13 @@ async def maybe_auto_merge(
                 )
 
         if cfg.require_ci_success:
-            # Mira posts its status with the token, so trust only the token's own account;
-            # the configured bot name stands in only when that account is unknown.
+            # Mira posts its status with the token, so trust only the token's own account.
+            # If that account is unknown, trust none: Mira's status then counts as CI.
             self_username = getattr(provider, "_self_username", None)
             token_login = (
                 str(await self_username() or "").lower() if callable(self_username) else ""
             )
-            bot_logins = frozenset({token_login or bot_name.removesuffix("[bot]").lower()})
+            bot_logins = frozenset({token_login} - {""})
             ci_ok, ci_reason, ci_pending = await forge.check_ci(
                 client, owner, repo, expected_sha, bot_logins
             )
