@@ -161,7 +161,9 @@ index:
 # and its repos and authors take a "forgejo:" prefix (entries without one are GitHub-only).
 # On GitHub, CI is check runs and commit statuses; on Forgejo it is commit statuses
 # (Mira's own "Mira" status is ignored), and Mira waits until CI reports at least one,
-# so set require_ci_success: false if your Forgejo repos have no CI.
+# so repositories without CI need require_ci_success: false. That setting is
+# deployment-wide: it disables CI enforcement for ALL enabled repositories on both
+# GitHub and Forgejo, so in a mixed setup prefer adding CI to the Forgejo repos.
 # On Forgejo, Mira's token account approves and merges, so it needs write access to
 # the repo and must be allowed to merge into the base branch. Forgejo does not let a
 # PR's author approve it, so PRs opened by that account are approved by no one.
